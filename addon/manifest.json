@@ -1,0 +1,13 @@
+{
+  "manifest_version": 2,
+  "name": "MSNP for Thunderbird",
+  "description": "Windows Live Messenger 2009 chat for compatible MSNP18 services. Restart Thunderbird after updating or re-enabling this add-on.",
+  "version": "0.2.0",
+  "browser_specific_settings": { "gecko": { "id": "msnp18@msnpforthunderbird.local", "strict_min_version": "153.0" } },
+  "experiment_apis": {
+    "msnp18": {
+      "schema": "schema.json",
+      "parent": { "scopes": ["addon_parent"], "script": "experiment.js", "events": ["startup"], "paths": [["msnp18"]] }
+    }
+  }
+}

@@ -1,0 +1,12 @@
+.env
+.env.*
+*.env
+.build/
+.local/
+artifacts/
+profiles/
+*.xpi
+*.log
+*.pcap
+*.pcapng
+__pycache__/

@@ -1,0 +1,366 @@
+"use strict";
+
+globalThis.MsnpTransfers = (() => {
+  const P = globalThis.MsnpP2P;
+  const CHUNK = 1050;
+  const random = () => crypto.getRandomValues(new Uint32Array(1))[0];
+  const guid = () => crypto.randomUUID().toUpperCase();
+  const sessionType = "sessionreq";
+  const closeType = "sessionclose";
+
+  // One peer bridge owns the packet numbering and reassembly state shared by all its calls.
+  class Bridge {
+    constructor(manager, board, local, remote, version) {
+      Object.assign(this, {manager, board, local, remote, version});
+      this.sequence = random();
+      this.number = 0;
+      this.syn = false;
+      this.fragments = new Map();
+      this.queue = Promise.resolve();
+      this.queued = 0;
+    }
+
+    sendPacket(bytes) {
+      return this.board.sendP2P(this.remote, bytes);
+    }
+
+    packet2(packet) {
+      const id = this.sequence;
+      const first = !this.syn && !!packet.body?.length;
+      if (first) this.syn = true;
+      const data = P.pack2({...packet, id, op: (packet.op || 0) | (first ? 3 : 0), peerInfo: first || packet.peerInfo});
+      this.sequence = (id + new DataView(data.buffer).getUint16(2)) >>> 0;
+      return data;
+    }
+
+    async sendControl(first, call, type, fields, response = false) {
+      const body = P.packSLP({
+        first, to: this.remote, from: this.local, id: call.id, branch: response ? call.branch : call.branch || guid(),
+        sequence: response ? 1 : 0, type, body: fields,
+      });
+      const identifier = random(), ack = random(), number = ++this.number & 0xffff;
+      for (let offset = 0; offset < body.length; offset += CHUNK) {
+        const part = body.subarray(offset, offset + CHUNK);
+        const data = this.version === 2 ? this.packet2({number, flags: !offset ? 1 : 0,
+          remaining: body.length - offset - part.length, body: part})
+          : P.pack1({id: identifier, offset, total: body.length, ack, body: part});
+        await this.sendPacket(data);
+      }
+    }
+
+    reply(call, status, type = sessionType, fields = "SessionID: " + call.session) {
+      return this.sendControl("MSNSLP/1.0 " + status, call, type, fields, true);
+    }
+
+    bye(call) {
+      return this.sendControl("BYE MSNMSGR:" + this.remote + " MSNSLP/1.0", call, closeType, "SessionID: " + call.session);
+    }
+
+    ack(packet) {
+      if (this.version === 2) {
+        const sync = !!(packet.op & 1) && !!packet.size;
+        return this.sendPacket(this.packet2({op: sync ? 3 : 0, peerInfo: sync, ack: (packet.id + packet.size) >>> 0}));
+      }
+      return this.sendPacket(P.pack1({session: packet.session, id: random(), total: packet.total, flags: 2,
+        ack: packet.id, ackSub: packet.ack, ackSize: packet.total}));
+    }
+
+    receive(bytes) {
+      if (this.closed) return;
+      if (this.queued >= 128) {
+        this.close();
+        return;
+      }
+      this.queued++;
+      this.queue = this.queue.then(() => this.closed ? undefined : this.process(bytes))
+        .catch(() => this.close()).finally(() => { this.queued--; });
+    }
+
+    async process(bytes) {
+      const v2 = this.version === 2;
+      const packet = v2 ? P.read2(bytes) : P.read1(bytes);
+      if (!packet) return;
+      if (v2 && packet.nak !== null) {
+        this.close();
+        return;
+      }
+      if (v2 && (packet.op & 3) === 3) this.syn = true;
+      const confirmation = v2 ? packet.ack : packet.flags === 2 ? packet.ack : null;
+      if (confirmation !== null) {
+        const done = [...this.manager.calls.values()].find(call => call.bridge === this &&
+          call.outgoing && call.finalAck === confirmation && call.transferred === call.size);
+        if (done) {
+          await this.manager.end(done, "complete");
+          await this.bye(done);
+        }
+      }
+      if (!packet.body.length) {
+        if (v2 && (packet.op & 2)) await this.ack(packet);
+        return;
+      }
+      if (packet.session) {
+        const call = [...this.manager.calls.values()].find(call => call.bridge === this && call.session === packet.session);
+        if (!call || call.outgoing || call.status !== "transferring" ||
+            (v2 ? (packet.flags & ~1) !== 6 : !(packet.flags & 0x10))) return;
+        const offset = v2 && !(packet.flags & 1) ? call.transferred : v2 ? 0 : packet.offset;
+        const total = v2 ? offset + packet.body.length + packet.remaining : packet.total;
+        if (total !== call.size || offset !== call.transferred || offset + packet.body.length > total ||
+            (call.packetKey !== undefined && call.packetKey !== (v2 ? packet.number : packet.id))) {
+          await this.manager.end(call, "failed");
+          await this.bye(call);
+          return;
+        }
+        call.packetKey = v2 ? packet.number : packet.id;
+        try {
+          await call.sink.write(packet.body);
+          if (!this.manager.active(call)) return;
+          call.transferred += packet.body.length;
+          this.manager.progress(call);
+          const complete = call.transferred === total;
+          if (complete) {
+            await call.sink.finish();
+            if (!this.manager.active(call)) return;
+            await this.manager.end(call, "complete");
+          }
+          if (v2 ? (packet.op & 2) : complete) await this.ack(packet);
+          if (complete) await this.bye(call);
+        } catch {
+          if (this.manager.active(call)) await this.manager.end(call, "failed");
+          await this.bye(call);
+        }
+        return;
+      }
+
+      if (v2 ? (packet.flags & ~1) !== 0 : packet.flags !== 0) return;
+      if (v2 && (packet.op & 2)) await this.ack(packet);
+      const key = v2 ? packet.number : packet.id;
+      let assembly = this.fragments.get(key);
+      const start = v2 ? !!(packet.flags & 1) : packet.offset === 0;
+      if (start) {
+        const total = v2 ? packet.body.length + packet.remaining : packet.total;
+        if (!total || total > 64 * 1024 || this.fragments.size >= 8) return;
+        assembly = {body: new Uint8Array(total), offset: 0, first: packet};
+        this.fragments.set(key, assembly);
+      }
+      if (!assembly) return;
+      const offset = v2 ? assembly.body.length - packet.remaining - packet.body.length : packet.offset;
+      if (offset !== assembly.offset || offset + packet.body.length > assembly.body.length) {
+        this.fragments.delete(key);
+        return;
+      }
+      assembly.body.set(packet.body, offset);
+      assembly.offset += packet.body.length;
+      if (assembly.offset !== assembly.body.length) return;
+      this.fragments.delete(key);
+      if (!v2) await this.ack(assembly.first);
+      const slp = P.readSLP(assembly.body);
+      if (slp) await this.manager.control(this, slp);
+    }
+
+    close() {
+      if (this.closed) return;
+      this.closed = true;
+      this.fragments.clear();
+      this.manager.bridges.delete(this);
+      for (const call of this.manager.calls.values()) {
+        if (call.bridge === this) this.manager.end(call, "failed").catch(() => {});
+      }
+    }
+  }
+
+  return class MsnpTransfers {
+    constructor(chats) {
+      this.chats = chats;
+      this.bridges = new Set();
+      this.calls = new Map();
+    }
+
+    active(call) { return this.calls.get(call.id) === call; }
+
+    bridge(board, remote, version) {
+      const existing = [...this.bridges].find(b => b.board === board && b.remote === remote && b.version === version);
+      if (existing) return existing;
+      if (this.bridges.size >= 32) throw new Error("Too many Messenger file transfer connections.");
+      const local = this.chats.username + (version === 2 ? ";{" + P.unbrace(this.chats.endpointId).toLowerCase() + "}" : "");
+      const bridge = new Bridge(this, board, local, remote, version);
+      this.bridges.add(bridge);
+      return bridge;
+    }
+
+    receive(board, sender, headers, bytes) {
+      if (board.key?.startsWith("sb:") || !board.members.has(sender) || sender === this.chats.username) return;
+      const from = (headers.get("p2p-src") || sender).toLowerCase();
+      const to = (headers.get("p2p-dest") || "").toLowerCase();
+      const [user, device] = from.split(";");
+      const [destination, localDevice] = to.split(";");
+      if (user !== sender || destination !== this.chats.username) return;
+      if (localDevice && P.unbrace(localDevice) !== P.unbrace(this.chats.endpointId).toLowerCase()) return;
+      const version = P.read2(bytes) ? 2 : P.read1(bytes) ? 1 : 0;
+      if (!version || (version === 2 && !P.GUID.test(P.unbrace(device)))) return;
+      const remote = version === 2 ? from : user;
+      this.bridge(board, remote, version).receive(bytes);
+    }
+
+    describe(call) {
+      const {id, name, size, outgoing, status, transferred} = call;
+      const sender = call.bridge.remote.split(";")[0];
+      return {id, name, size, outgoing, status, transferred, sender, conversation: sender};
+    }
+
+    publish(call) { this.chats.emit("fileState", this.describe(call)); }
+
+    register(call) {
+      if (this.calls.size >= 8 || this.calls.has(call.id) ||
+          [...this.calls.values()].some(other => other.bridge === call.bridge && other.session === call.session)) return false;
+      this.calls.set(call.id, call);
+      call.status = "offered";
+      call.transferred = 0;
+      this.progress(call, true);
+      return true;
+    }
+
+    progress(call, force = false) {
+      clearTimeout(call.timer);
+      call.timer = setTimeout(() => {
+        this.end(call, "failed").then(() => call.bridge.bye(call)).catch(() => {});
+      }, call.status === "offered" ? 600000 : 120000);
+      if (force || !call.lastUpdate || Date.now() - call.lastUpdate > 250) {
+        call.lastUpdate = Date.now();
+        this.publish(call);
+      }
+    }
+
+    async end(call, status) {
+      if (!this.active(call)) return;
+      this.calls.delete(call.id);
+      clearTimeout(call.timer);
+      call.status = status;
+      try {
+        if (call.sink && status !== "complete") await call.sink.abort();
+        await call.source?.close?.();
+      } finally {
+        this.publish(call);
+      }
+    }
+
+    async offer(board, source) {
+      if (board.key.startsWith("sb:") || !board.members.has(board.peer)) throw new Error("Choose a direct conversation for file transfer.");
+      const {name, size} = source;
+      const context = P.context(name, size);
+      const address = board.devices.get(board.peer);
+      const bridge = this.bridge(board, address || board.peer, address ? 2 : 1);
+      let session;
+      do { session = random(); } while (!session || [...this.calls.values()].some(c => c.session === session));
+      const call = {bridge, session, id: guid(), branch: guid(), name, size, source, outgoing: true};
+      if (!this.register(call)) throw new Error("Too many open file invitations.");
+      try {
+        await bridge.sendControl("INVITE MSNMSGR:" + bridge.remote + " MSNSLP/1.0", call, sessionType,
+          `EUF-GUID: {${P.FILE_APP}}\r\nSessionID: ${session}\r\nAppID: 2\r\nRequestFlags: 16\r\nContext: ${context}`);
+        return call.id;
+      } catch (error) {
+        await this.end(call, "failed");
+        throw error;
+      }
+    }
+
+    async control(bridge, slp) {
+      const {first, type, id, body, session} = slp;
+      const recipient = /^<msnmsgr:([^>]+)>$/i.exec(slp.headers.get("to") || "")?.[1]?.toLowerCase();
+      const sender = /^<msnmsgr:([^>]+)>$/i.exec(slp.headers.get("from") || "")?.[1]?.toLowerCase();
+      if (recipient !== bridge.local || sender !== bridge.remote) return;
+      const call = this.calls.get(id);
+      if (call && call.bridge !== bridge) return;
+      if (first.startsWith("INVITE ") && type === sessionType) {
+        if (call || !Number.isInteger(session) || session <= 0 || session > 0xffffffff) return;
+        const file = P.unbrace(body.get("euf-guid")).toUpperCase() === P.FILE_APP &&
+          body.get("appid") === "2" && P.readContext(body.get("context"));
+        const incoming = {bridge, session, id, branch: slp.branch, ...file, outgoing: false};
+        if (!file || !this.register(incoming)) {
+          await bridge.reply(slp, "603 Decline");
+          return;
+        }
+        this.chats.emit("fileOffer", this.describe(incoming));
+        return;
+      }
+      if (!call) return;
+      if (first.startsWith("INVITE ") && type === "transreq") {
+        const nonce = body.has("hashed-nonce") ? "Hashed-Nonce" : "Nonce";
+        await bridge.reply(slp, "200 OK", "transresp", "Bridge: TCPv1\r\nListening: false\r\n" +
+          nonce + ": {00000000-0000-0000-0000-000000000000}");
+      } else if (first.startsWith("BYE ")) {
+        const complete = call.outgoing && call.status === "transferring" && call.transferred === call.size;
+        await this.end(call, complete ? "complete" : "cancelled");
+      } else if (type === sessionType && first.startsWith("MSNSLP/1.0 ") && session === call.session) {
+        if (first.startsWith("MSNSLP/1.0 200 ") && call.outgoing && call.status === "offered") {
+          call.status = "transferring";
+          this.progress(call, true);
+          this.sendFile(call).catch(async () => {
+            if (!this.active(call)) return;
+            await this.end(call, "failed");
+            await bridge.bye(call).catch(() => {});
+          });
+        } else if (!first.startsWith("MSNSLP/1.0 200 ")) {
+          await this.end(call, first.startsWith("MSNSLP/1.0 603 ") ? "declined" : "failed");
+        }
+      }
+    }
+
+    async sendFile(call) {
+      const bridge = call.bridge;
+      const id = random(), ack = random(), number = ++bridge.number & 0xffff;
+      while (call.transferred < call.size) {
+        const offset = call.transferred;
+        const count = Math.min(CHUNK, call.size - offset);
+        const part = await call.source.read(offset, count);
+        if (!this.active(call)) return;
+        if (!(part instanceof Uint8Array) && !ArrayBuffer.isView(part)) throw new Error("The selected file is unreadable.");
+        if (part.byteLength !== count) throw new Error("The file size changed during transfer.");
+        const body = new Uint8Array(part.buffer, part.byteOffset, part.byteLength);
+        const remaining = call.size - offset - count;
+        const bytes = bridge.version === 2 ? bridge.packet2({session: call.session, op: remaining ? 0 : 2,
+          flags: offset ? 6 : 7, number, remaining, body}) : P.pack1({session: call.session,
+          id, offset, total: call.size, flags: 0x01000030, ack, body, app: 2});
+        if (!remaining) call.finalAck = bridge.version === 2 ? bridge.sequence : id;
+        call.transferred += count;
+        this.progress(call);
+        await bridge.sendPacket(bytes);
+        if (!this.active(call)) return;
+      }
+    }
+
+    async accept(id, sink) {
+      const call = this.calls.get(id);
+      if (!call || call.outgoing || call.status !== "offered") {
+        await sink.abort();
+        throw new Error("The Messenger file invitation has ended.");
+      }
+      call.sink = sink;
+      call.status = "transferring";
+      this.progress(call, true);
+      try {
+        await call.bridge.reply(call, "200 OK");
+        if (!call.size && this.active(call)) {
+          await sink.finish();
+          await this.end(call, "complete");
+          await call.bridge.bye(call);
+        }
+      } catch (error) {
+        await this.end(call, "failed");
+        throw error;
+      }
+    }
+
+    async cancel(id) {
+      const call = this.calls.get(id);
+      if (!call) return;
+      const decline = !call.outgoing && call.status === "offered";
+      await this.end(call, decline ? "declined" : "cancelled");
+      if (decline) await call.bridge.reply(call, "603 Decline");
+      else await call.bridge.bye(call);
+    }
+
+    boardClosed(board) {
+      for (const bridge of this.bridges) if (bridge.board === board) bridge.close();
+    }
+  };
+})();
