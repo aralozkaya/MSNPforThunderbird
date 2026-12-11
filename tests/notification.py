@@ -184,4 +184,3 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     exercise(parser.parse_args().binary.resolve(strict=True))
     print("Passed local MSNP18 notification session.")
-

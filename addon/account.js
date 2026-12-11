@@ -321,4 +321,3 @@ globalThis.MsnpAccount = (() => {
     return account;
   };
 })();
-
