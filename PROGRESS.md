@@ -161,3 +161,9 @@ Added a CodeQL workflow because the main branch rules require CodeQL and the rep
 Addressed the initial review across account setup, contact and Circle state, conversation controls, file finalization, profile sync, and wink packaging and playback. TLS defaults on and plaintext requires account opt-in. File delivery requires a matching final acknowledgement. Release publishing now waits for the dependency scan at the release revision.
 
 The Node suite passed, including relay tests for disk failure and cancellation during finalization on both P2P versions. Disposable Thunderbird 162.0 and 153.9.0 ESR passed account setup, chat controls, and all 15 default wink previews. The monthly build passed synthetic profile and SOAP tests. The review tool also flagged JavaScript regular-expression `exec` calls as shell commands. Those calls do not launch processes.
+
+## CodeRabbit review, second pass
+
+Addressed four follow-up comments and two architecture findings. Unsaved replacement passwords stay in memory for reconnects to the same sign-in origin. Failed roaming writes still apply the local picture in Messenger presence. Contact membership retries distinguish the current SOAP roster from a replayed notification update. Live tests use TLS. Save authorization is bound to the exact incoming offer, and empty files are declined because the transfer cannot confirm their delivery.
+
+All 17 Node tests and actionlint passed. The new regression coverage checks stale transfer authorization, zero-byte offers, local pictures after failed storage writes, and unsaved password reuse.

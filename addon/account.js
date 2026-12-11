@@ -31,6 +31,7 @@ globalThis.MsnpAccount = (() => {
     connect() { this.startSession(this.imAccount.password, true); },
     startSession(password, nativeLogin = false) {
       if (this.session || this.connecting || this.connected) return;
+      const retryingAuth = this.imAccount.connectionErrorReason === Ci.prplIAccount.ERROR_AUTHENTICATION_FAILED;
       this.reportConnecting();
       if (!this.provider.active) {
         this.finish(Ci.prplIAccount.ERROR_OTHER_ERROR, "Restart Thunderbird to load the enabled Messenger add-on.");
@@ -40,8 +41,12 @@ globalThis.MsnpAccount = (() => {
       try { endpoints = MsnpSettings.read(this); }
       catch (err) { this.finish(Ci.prplIAccount.ERROR_INVALID_SETTINGS, err.message); return; }
       const authOrigin = new URL(endpoints.authUrl).origin;
-      if (nativeLogin && (!password || this.prefs.getStringPref("credentialOrigin", "") !== authOrigin ||
-          this.imAccount.connectionErrorReason === Ci.prplIAccount.ERROR_AUTHENTICATION_FAILED)) {
+      if (this.reconnectPassword?.origin !== authOrigin || retryingAuth) this.reconnectPassword = null;
+      if (nativeLogin) {
+        password = this.reconnectPassword?.value ||
+          (this.prefs.getStringPref("credentialOrigin", "") === authOrigin && !retryingAuth ? password : "");
+      }
+      if (nativeLogin && !password) {
         const entry = { value: "" };
         const remember = { value: false };
         if (!Services.prompt.promptPassword(null, "Messenger sign-in",
@@ -50,6 +55,7 @@ globalThis.MsnpAccount = (() => {
           return;
         }
         password = entry.value;
+        this.reconnectPassword = {origin: authOrigin, value: password};
         if (remember.value) this.rememberForOrigin(authOrigin, password);
       }
       if (!this.prefs.prefHasUserValue("deviceId")) {
@@ -169,6 +175,7 @@ globalThis.MsnpAccount = (() => {
     },
     failed(error) {
       const auth = error?.code === "auth" || error?.code === "authentication" || error?.code === 911;
+      if (auth) this.reconnectPassword = null;
       this.finish(auth ? Ci.prplIAccount.ERROR_AUTHENTICATION_FAILED : error?.code === "remote-signout"
         ? Ci.prplIAccount.ERROR_OTHER_ERROR : Ci.prplIAccount.ERROR_NETWORK_ERROR,
         error?.message || "Messenger connection failed.");
@@ -327,6 +334,7 @@ globalThis.MsnpAccount = (() => {
     },
     unInit() {
       if (this.session) this.disconnect();
+      this.reconnectPassword = null;
       this.pendingPasswordSave = null;
       this.provider.accounts.delete(this);
       for (const conv of this.conversations.values()) clearTimeout(conv.typingExpiry);

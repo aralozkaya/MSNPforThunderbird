@@ -407,7 +407,7 @@
       return this.transfers.offer(board, source);
     }
 
-    acceptFile(id, sink) { return this.transfers.accept(id.toUpperCase(), sink); }
+    acceptFile(id, sink, offerToken) { return this.transfers.accept(id.toUpperCase(), sink, offerToken); }
 
     cancelFile(conversation, id) {
       const key = id.toUpperCase();

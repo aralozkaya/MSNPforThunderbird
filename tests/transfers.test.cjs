@@ -25,13 +25,20 @@ for (const version of [1, 2]) {
       }
     };
     const data = Buffer.from("Unicode 🌐 file data".repeat(300));
+    const token = id => events.findLast(([kind,state]) => kind === "fileOffer" && state.id === id)[1].offerToken;
     try {
+      await assert.rejects(send.offer(boardA, {name:"empty.txt",size:0}), /empty file/);
       await send.offer(boardA, {name:"example.txt",size:data.length,read:async (offset,count)=>data.subarray(offset,offset+count)});
       await flush();
       const offer = events.find(([name]) => name === "fileOffer")?.[1];
       assert.ok(offer);
       let finished = false;
-      await receive.accept(offer.id, {write:async bytes=>received.push(Buffer.from(bytes)),finish:async()=>{finished=true;},abort:async()=>{}});
+      let staleAborted = false;
+      await assert.rejects(receive.accept(offer.id, {abort:async()=>{staleAborted=true;}}, Symbol()), /invitation has ended/);
+      assert.equal(staleAborted, true);
+      await receive.accept(offer.id, {
+        write:async bytes=>received.push(Buffer.from(bytes)),finish:async()=>{finished=true;},abort:async()=>{},
+      }, offer.offerToken);
       await flush();
       assert.equal(finished,true);
       assert.deepEqual(Buffer.concat(received),data);
@@ -53,7 +60,7 @@ for (const version of [1, 2]) {
         write: async () => {},
         finish: async () => { throw new Error("Destination disappeared"); },
         abort: async () => { throw new Error("Cleanup failed"); },
-      });
+      }, token(rejected));
       await flush();
       const terminal = id => events.filter(([kind,state]) => kind === "fileState" && state.id === id);
       assert.ok(terminal(rejected).some(([,state])=>state.outgoing && state.status === "delivery unconfirmed"));
@@ -68,7 +75,7 @@ for (const version of [1, 2]) {
         write: async () => {},
         finish: () => new Promise(resolve => { release = resolve; }),
         abort: async () => assert.fail("A finalizing file should never be removed"),
-      });
+      }, token(racing));
       await flush();
       assert.equal(typeof release, "function");
       const cancel = receive.cancel(racing);

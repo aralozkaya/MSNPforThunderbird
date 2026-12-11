@@ -10,11 +10,12 @@ const peer = "buddy@example.invalid";
 const owner = "owner@example.invalid";
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-function setup({requestObject, supportStorage = false, conflictAnswer} = {}) {
+function setup({requestObject, supportStorage = false, conflictAnswer, rejectStorageWrite = false, requestPassword} = {}) {
   const flags = {
     STATUS_AVAILABLE: 7, STATUS_UNAVAILABLE: 6, STATUS_AWAY: 5, STATUS_IDLE: 4, STATUS_OFFLINE: 1, STATUS_INVISIBLE: 2,
   };
   const calls = [];
+  const passwords = [];
   const intervals = new Map();
   const prefs = new Map();
   const picture = new Uint8Array([1, 2, 3]);
@@ -30,7 +31,7 @@ function setup({requestObject, supportStorage = false, conflictAnswer} = {}) {
     URL,
     atob,
     crypto: webcrypto,
-    Ci: {imIStatusInfo: flags, prplIAccount: {NO_ERROR: 0}, nsIFileURL},
+    Ci: {imIStatusInfo: flags, prplIAccount: {NO_ERROR: 0, ERROR_AUTHENTICATION_FAILED: 4}, nsIFileURL},
     ChromeUtils: {importESModule(uri) {
       if (uri.endsWith("IMServices.sys.mjs")) return {IMServices:{core:{globalUserStatus}}};
       return {GenericAccountBuddyPrototype: {}, GenericAccountPrototype: {
@@ -63,10 +64,15 @@ function setup({requestObject, supportStorage = false, conflictAnswer} = {}) {
       raster: bytes => ({bytes, dataURI:"data:image/png;base64,test"}),
       read: async () => ({profileId:"test", avatarUrl: remote && "https://example.invalid/avatar"}),
       readAvatar: async () => ({bytes: remote}),
-      async setAvatar(options) { calls.push(["storage", options.bytes]); remote = options.bytes; },
+      async setAvatar(options) {
+        calls.push(["storage", options.bytes]);
+        if (rejectStorageWrite) throw new Error("Storage write rejected");
+        remote = options.bytes;
+      },
     },
     MsnpSession: class {
-      constructor() {
+      constructor({password}) {
+        passwords.push(password);
         this.chats = {async requestObject(name, descriptor, options) {
           calls.push(["download", name, descriptor, options.background]);
           return requestObject ? requestObject(descriptor) : picture;
@@ -81,7 +87,10 @@ function setup({requestObject, supportStorage = false, conflictAnswer} = {}) {
     Services: {
       uuid: {generateUUID: () => "{mock}"},
       wm: {getMostRecentWindow: () => conflictAnswer !== undefined ? {} : null},
-      prompt: {confirmEx() { calls.push(["conflict"]); return conflictAnswer; }},
+      prompt: {
+        confirmEx() { calls.push(["conflict"]); return conflictAnswer; },
+        promptPassword(win, title, message, entry) { entry.value = requestPassword(); return true; },
+      },
     },
     IOUtils: {async read(path) { assert.equal(path,"profile-icon.png"); return picture; }},
     setTimeout,
@@ -92,11 +101,11 @@ function setup({requestObject, supportStorage = false, conflictAnswer} = {}) {
   vm.runInContext(readFileSync("addon/profileSync.js","utf8"),context);
   vm.runInContext(readFileSync("addon/account.js","utf8"),context);
   const adapter = context.MsnpAccount({active:true,accounts:new Set()}, {}, {
-    name:owner, statusInfo:{statusType:flags.STATUS_AVAILABLE},
+    name:owner, connectionErrorReason:0, statusInfo:{statusType:flags.STATUS_AVAILABLE},
   });
   adapter.buddies.set(peer,{setStatus() {}});
   adapter.contacts.set(peer,{avatarDescriptor:"picture-a", status:"NLN", listMask:1});
-  return {adapter,calls,intervals,prefs,globalUserStatus,picture,changeServer: bytes => {remote = bytes;}};
+  return {adapter,calls,intervals,prefs,globalUserStatus,picture,passwords,changeServer: bytes => {remote = bytes;}};
 }
 
 test("online avatars appear in the contact row on login, every ten minutes and on manual refresh", async () => {
@@ -213,5 +222,35 @@ test("a service without roaming storage still advertises the native profile pict
   await tick();
   await adapter.profileWrites;
   assert.deepEqual(calls.filter(call => call[0] !== "download"),[["presence",picture],["presence",picture]]);
+  adapter.disconnect();
+});
+
+test("an unsaved replacement password is reused for a reconnect to the same origin", async () => {
+  let prompts = 0;
+  const {adapter,prefs,passwords} = setup({
+    requestPassword() { prompts++; return "test replacement"; },
+  });
+  prefs.set("credentialOrigin", "https://example.invalid");
+  adapter.imAccount.password = "test previous";
+  adapter.imAccount.connectionErrorReason = 4;
+  adapter.connect();
+  await tick();
+  adapter.disconnect();
+  adapter.imAccount.connectionErrorReason = 0;
+  adapter.connect();
+  await tick();
+  assert.deepEqual(passwords, ["test replacement", "test replacement"]);
+  assert.equal(prompts, 1);
+  assert.equal(adapter.imAccount.password, "test previous");
+  adapter.disconnect();
+});
+
+test("a rejected storage write still advertises the local picture without recording a baseline", async () => {
+  const {adapter,calls,picture,prefs} = setup({supportStorage:true, rejectStorageWrite:true});
+  adapter.startSession("fixture");
+  await tick();
+  await adapter.profileWrites;
+  assert.deepEqual(calls.filter(([kind]) => kind === "presence"), [["presence", picture]]);
+  assert.equal(prefs.has("pictureSyncBaseline"), false);
   adapter.disconnect();
 });

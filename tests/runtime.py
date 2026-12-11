@@ -33,7 +33,7 @@ def live_credentials(path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--live-env", type=Path, help="External CrossTalk test account, live sign-in only")
+    parser.add_argument("--live-env", type=Path, help="External CrossTalk test account for live sign-in over TLS")
     parser.add_argument("--peer", help="Authorized online Messenger account for the live exchange")
     parser.add_argument("--peer-media", action="store_true", help="Exchange test image assets with the authorized peer")
     parser.add_argument("--xpi", type=Path, default=ROOT / ".build" / "msnp-for-thunderbird.xpi")

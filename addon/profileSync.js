@@ -104,7 +104,12 @@ globalThis.MsnpProfileSync = (() => {
       nextLocal = remoteHash;
       selected = incoming;
     } else if (choice === "local") {
-      await MsnpProfile.setAvatar({...options, ...profile, bytes, canContinue: live});
+      try {
+        await MsnpProfile.setAvatar({...options, ...profile, bytes, canContinue: live});
+      } catch (error) {
+        await advertise(bytes, localHash);
+        throw error;
+      }
       if (!live()) return;
       nextRemote = localHash;
     }

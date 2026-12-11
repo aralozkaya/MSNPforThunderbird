@@ -223,9 +223,9 @@ globalThis.MsnpTransfers = (() => {
     }
 
     describe(call) {
-      const {id, name, size, outgoing, status, transferred} = call;
+      const {id, name, size, outgoing, status, transferred, offerToken} = call;
       const sender = call.bridge.remote.split(";")[0];
-      return {id, name, size, outgoing, status, transferred, sender, conversation: sender};
+      return {id, name, size, outgoing, status, transferred, offerToken, sender, conversation: sender};
     }
 
     publish(call) { this.chats.emit("fileState", this.describe(call)); }
@@ -297,6 +297,7 @@ globalThis.MsnpTransfers = (() => {
     async offer(board, source) {
       if (board.key.startsWith("sb:") || !board.members.has(board.peer)) throw new Error("Choose a direct conversation for file transfer.");
       const {name, size} = source;
+      if (!size) throw new Error("Messenger cannot confirm delivery of an empty file.");
       const context = P.context(name, size);
       const address = board.devices.get(board.peer);
       const bridge = this.bridge(board, address || board.peer, address ? 2 : 1);
@@ -326,8 +327,8 @@ globalThis.MsnpTransfers = (() => {
         if (call || !Number.isInteger(session) || session <= 0 || session > 0xffffffff) return;
         const file = P.unbrace(body.get("euf-guid")).toUpperCase() === P.FILE_APP &&
           body.get("appid") === "2" && P.readContext(body.get("context"));
-        const incoming = {bridge, session, id, branch: slp.branch, ...file, outgoing: false};
-        if (!file || !this.register(incoming)) {
+        const incoming = {bridge, session, id, branch: slp.branch, ...file, outgoing: false, offerToken: Symbol()};
+        if (!file?.size || !this.register(incoming)) {
           await bridge.reply(slp, "603 Decline");
           return;
         }
@@ -504,9 +505,9 @@ globalThis.MsnpTransfers = (() => {
       }
     }
 
-    async accept(id, sink) {
+    async accept(id, sink, offerToken) {
       const call = this.calls.get(id);
-      if (!call || call.outgoing || call.status !== "offered") {
+      if (!call || call.outgoing || call.status !== "offered" || call.offerToken !== offerToken) {
         await sink.abort();
         throw new Error("The Messenger file invitation has ended.");
       }
@@ -515,10 +516,6 @@ globalThis.MsnpTransfers = (() => {
       this.progress(call, true);
       try {
         await call.bridge.reply(call, "200 OK");
-        if (!call.size && this.active(call)) {
-          await this.commit(call);
-          await call.bridge.bye(call);
-        }
       } catch (error) {
         if (this.active(call)) await this.endWithSignal(call, "failed", () => call.bridge.bye(call));
         else if (call.status === "failed") await call.bridge.bye(call).catch(() => {});

@@ -16,7 +16,7 @@ Double-click a Messenger contact in Thunderbird Chat to open the message compose
 
 ## Messenger conversation controls
 
-- **Send file** opens Thunderbird’s file picker. **Nudge** sends a Messenger nudge. **Emoticons** opens the Messenger 2009 palette. Select an icon to insert its text shortcut into your draft.
+- **Send file** opens Thunderbird’s file picker. A file must contain at least one byte for Messenger to confirm delivery. **Nudge** sends a Messenger nudge. **Emoticons** opens the Messenger 2009 palette. Select an icon to insert its text shortcut into your draft.
 - **More → Send wink…** opens the default wink picker. Choose a wink and select **Preview** to play it locally, **Send** to share it, or **Choose a file…** to send another archive. The default catalog contains the 15 winks from Msngr.
 - **More** also opens actions for sending PNG or GIF custom emoticons and 16 kHz mono Siren WAV clips. It contains contact invitations, manual contact picture downloads, blocking, and device management where applicable.
 - **Received items** lets you accept, decline or cancel transfers, play received winks with Ruffle, preview custom emoticons, or save a media file. **Use in this chat** enables a received emoticon shortcut in the current direct conversation.

@@ -491,17 +491,21 @@ globalThis.MsnpSession = (() => {
             }
             const block = action === "block";
             const clear = block ? 2 : 4, add = block ? 4 : 2;
-            if (replayed.RML !== clear && (contact?.listMask & clear)) {
+            if (contact?.listMask & clear) {
               await role(block ? "Allow" : "Block", true);
-              this.pendingListUpdates.set("RML:" + email, clear);
-              await wire("RML", clear);
-              this.pendingListUpdates.delete("RML:" + email);
+              if (replayed.RML !== clear) {
+                this.pendingListUpdates.set("RML:" + email, clear);
+                await wire("RML", clear);
+                this.pendingListUpdates.delete("RML:" + email);
+              }
             }
-            if (replayed.ADL !== add && !(contact?.listMask & add)) {
+            if (!(contact?.listMask & add)) {
               await role(block ? "Block" : "Allow");
-              this.pendingListUpdates.set("ADL:" + email, add);
-              await wire("ADL", add);
-              this.pendingListUpdates.delete("ADL:" + email);
+              if (replayed.ADL !== add) {
+                this.pendingListUpdates.set("ADL:" + email, add);
+                await wire("ADL", add);
+                this.pendingListUpdates.delete("ADL:" + email);
+              }
             }
           } else if (action !== "deny") {
             throw new Error("Unknown contact operation.");
