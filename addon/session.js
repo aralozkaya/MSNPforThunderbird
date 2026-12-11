@@ -77,6 +77,7 @@ globalThis.MsnpSession = (() => {
       this.contacts = new Map();
       this.circles = new MsnpCircles(this);
       this.rosterQueue = Promise.resolve();
+      this.pendingListUpdates = new Map();
       this.pendingChat = [];
     }
 
@@ -221,11 +222,20 @@ globalThis.MsnpSession = (() => {
     }
 
     async setPicture(bytes) {
-      const picture = bytes ? encodeURIComponent(await this.chats.publishObject(3, bytes)) : "0";
-      if (this.signal.aborted) return;
-      this.picture = picture;
-      const published = this.presenceQueue.then(() => {
-        if (this.connected) return this.publishPresence(this.status, null);
+      const published = this.presenceQueue.then(async () => {
+        if (this.signal.aborted || !this.connected) return;
+        const store = this.chats.transfers.store;
+        const previous = this.picture;
+        const picture = bytes ? await store.publish(3, bytes, {pinPicture:true}) : null;
+        this.picture = picture ? encodeURIComponent(picture) : "0";
+        try {
+          await this.publishPresence(this.status, null);
+          store.confirmPicture();
+        } catch (error) {
+          this.picture = previous;
+          store.discardPendingPicture();
+          throw error;
+        }
       });
       this.presenceQueue = published.catch(() => {});
       await published;
@@ -470,15 +480,28 @@ globalThis.MsnpSession = (() => {
             if (contact?.guid) await MsnpRoster.update({ ...options, guid: contact.guid, enabled: false });
             await wire("RML", 1);
           } else if (action === "block" || action === "unblock") {
+            const replayed = {};
+            for (const verb of ["RML", "ADL"]) {
+              const key = verb + ":" + email;
+              const pending = this.pendingListUpdates.get(key);
+              if (!pending) continue;
+              await wire(verb, pending);
+              this.pendingListUpdates.delete(key);
+              replayed[verb] = pending;
+            }
             const block = action === "block";
             const clear = block ? 2 : 4, add = block ? 4 : 2;
-            if (contact?.listMask & clear) {
+            if (replayed.RML !== clear && (contact?.listMask & clear)) {
               await role(block ? "Allow" : "Block", true);
+              this.pendingListUpdates.set("RML:" + email, clear);
               await wire("RML", clear);
+              this.pendingListUpdates.delete("RML:" + email);
             }
-            if (!(contact?.listMask & add)) {
+            if (replayed.ADL !== add && !(contact?.listMask & add)) {
               await role(block ? "Block" : "Allow");
+              this.pendingListUpdates.set("ADL:" + email, add);
               await wire("ADL", add);
+              this.pendingListUpdates.delete("ADL:" + email);
             }
           } else if (action !== "deny") {
             throw new Error("Unknown contact operation.");

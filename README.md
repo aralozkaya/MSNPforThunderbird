@@ -33,6 +33,8 @@ Open **Chat Accounts → Properties** for the Messenger account to select **Use 
 
 A first sign-in or a switch to a different sign-in origin can prompt for the password for that service.
 
+TLS is enabled by default for the notification server and switchboards. For a legacy service without TLS, uncheck **Use TLS for sign-in and chat connections** and explicitly enable **Allow unencrypted sign-in and chat for legacy servers** in the Messenger account settings. This exposes Messenger tickets, chat messages, and transfers on the network.
+
 ## Verification and limits
 
 The Windows x64 package was tested on Thunderbird 162.0 monthly and 153.9.0 ESR. Native chat and simulated peer tests cover direct and group chats, Circle traffic, offline retrieval, relay transfers, and Messenger objects. Live CrossTalk sign-in uses the existing authorized test account. The official Messenger client exchanged a live test message and reply with Thunderbird through CrossTalk, and Thunderbird received a completion acknowledgement for a file sent to that peer. Escargot sign-in and in-app playback of Siren voice clips remain open. Real-time voice and video calls are outside the project scope. [See the verification log](PROGRESS.md).

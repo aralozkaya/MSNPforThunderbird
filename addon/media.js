@@ -88,7 +88,7 @@ globalThis.MsnpMedia = (() => {
       this.size = 0;
     }
 
-    async publish(type, input, {location = "TFR.tmp", friendly = "AAA=", stamp} = {}) {
+    async publish(type, input, {location = "TFR.tmp", friendly = "AAA=", stamp, pinPicture = false} = {}) {
       const bytes = new Uint8Array(input);
       inspect(type, bytes);
       const sha = await hash(bytes);
@@ -99,15 +99,23 @@ globalThis.MsnpMedia = (() => {
       const key = type + ":" + sha;
       if (!this.objects.has(key)) {
         while (this.objects.size >= 64 || this.size + bytes.length > 8 * 1024 * 1024) {
-          const oldest = this.objects.keys().next().value;
+          const oldest = [...this.objects.keys()].find(id => id !== this.picture && id !== this.pendingPicture);
           this.size -= this.objects.get(oldest).bytes.length;
           this.objects.delete(oldest);
         }
         this.objects.set(key, {bytes, peers:new Set()});
         this.size += bytes.length;
       }
+      if (pinPicture) this.pendingPicture = key;
       return xml;
     }
+
+    confirmPicture() {
+      this.picture = this.pendingPicture;
+      this.discardPendingPicture();
+    }
+
+    discardPendingPicture() { this.pendingPicture = undefined; }
 
     authorize(meta, peer) {
       this.objects.get(meta.type + ":" + meta.sha)?.peers.add(peer);

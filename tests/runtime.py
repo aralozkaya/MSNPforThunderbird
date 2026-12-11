@@ -52,6 +52,9 @@ if __name__ == "__main__":
             print(execute(client, "install", str(args.xpi.resolve(strict=True))), flush=True)
             print(execute(client, "wizard"), flush=True)
             fixture = base64.b64encode(args.wink_fixture.read_bytes()).decode() if args.wink_fixture else None
+            if args.default_winks or fixture:
+                client.send("WebDriver:SetTimeouts", {"script": 180000})
+                client.connection.settimeout(185)
             print(execute(client, "open-chat", fixture, args.default_winks, args.no_winks), flush=True)
             print(execute(client, "account-settings"), flush=True)
             if args.live_env:

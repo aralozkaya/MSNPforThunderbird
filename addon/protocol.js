@@ -45,6 +45,7 @@ globalThis.MsnpProvider = (() => {
     name: "Windows Live Messenger (MSNP18)",
     normalizedName: "msnp18",
     usernameEmptyText: "Messenger email address",
+    passwordOptional: true,
     options: MsnpSettings.options,
     getAccount(account) { return MsnpAccount(provider, this, account); },
   };

@@ -155,3 +155,9 @@ Updated the README with the install and setup paths and added the BSD Zero Claus
 Pinned official Ruffle nightly 2026-12-11 because stable 0.8.0 still uses the affected Rust dependencies. The nightly updates `url` to 2.5.9, `serde_json` to 1.0.157, and `cookie` to 0.18.3, resolving five advisories. The other three IDs are unmaintained-crate notices and are listed individually in the OSV configuration. The full npm and Rust lockfile scan now passes locally. The updater waits for a compatible stable release so it cannot downgrade the pinned nightly.
 
 Added a CodeQL workflow because the main branch rules require CodeQL and the repository had no analysis configured.
+
+## CodeRabbit review, first pass
+
+Addressed the initial review across account setup, contact and Circle state, conversation controls, file finalization, profile sync, and wink packaging and playback. TLS defaults on and plaintext requires account opt-in. File delivery requires a matching final acknowledgement. Release publishing now waits for the dependency scan at the release revision.
+
+The Node suite passed, including relay tests for disk failure and cancellation during finalization on both P2P versions. Disposable Thunderbird 162.0 and 153.9.0 ESR passed account setup, chat controls, and all 15 default wink previews. The monthly build passed synthetic profile and SOAP tests. The review tool also flagged JavaScript regular-expression `exec` calls as shell commands. Those calls do not launch processes.

@@ -22,7 +22,7 @@ try {
   status.textContent = "Messenger wink";
   document.title = "Messenger wink playing";
 } catch (error) {
-  status.textContent = "Could not play this wink. You can save the original archive from Chat.";
+  status.textContent = "Could not play this wink.";
   document.title = "Messenger wink unavailable";
   console.warn("Messenger wink playback:", error.message);
 }

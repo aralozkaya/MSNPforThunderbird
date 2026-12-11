@@ -57,8 +57,16 @@ export async function extractWink(bytes, Archive) {
   const files = entries(bytes);
   const manifest = files.get("content.xml");
   if (!manifest || manifest.size > 65536) throw new Error("The wink manifest is missing or too large.");
-  const archive = await Archive.open(new File([bytes], "wink.cab"));
+  const worker = new Worker(new URL("./cab/worker-bundle.js", import.meta.url), {type:"module"});
+  Archive.init({getWorker: () => worker});
+  let deadline;
+  const startup = new Promise((resolve, reject) => {
+    worker.addEventListener("error", () => reject(new Error("The wink decoder failed.")), {once:true});
+    worker.addEventListener("messageerror", () => reject(new Error("The wink decoder failed.")), {once:true});
+    deadline = setTimeout(() => reject(new Error("The wink decoder timed out.")), 15000);
+  });
   try {
+    const archive = await Promise.race([Archive.open(new File([bytes], "wink.cab")), startup]);
     const xml = await (await archive.extractSingleFile(manifest.name)).text();
     if (/<!DOCTYPE/i.test(xml)) throw new Error("Invalid wink manifest.");
     const doc = new DOMParser().parseFromString(xml, "application/xml");
@@ -77,6 +85,8 @@ export async function extractWink(bytes, Archive) {
     }
     return swf;
   } finally {
-    archive.close();
+    clearTimeout(deadline);
+    worker.terminate();
+    Archive.init();
   }
 }

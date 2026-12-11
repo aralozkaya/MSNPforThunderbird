@@ -358,6 +358,8 @@ async function run() {
 
   const a = IMServices.accounts.createAccount(args[0], id);
   a.autoLogin = false;
+  a.setBool("tls", false);
+  a.setBool("allowPlaintext", true);
   a.setBool("receiveOffline", false);
   // Supply a one-time password directly to the same adapter method used by connect().
   // This avoids writing a live credential to the disposable login manager.

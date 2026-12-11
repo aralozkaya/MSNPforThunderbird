@@ -14,35 +14,54 @@ globalThis.MsnpFileDialogs = (() => {
     return { file: dialog.file, replace: result === picker.returnReplace };
   }
 
-  async function offer(conv) {
+  async function offer(conv, isCurrent = () => true) {
     if (conv.isChat) throw new Error("Choose a direct conversation to send a file.");
     const chats = conv._account.session.chats;
     const selected = await pick(picker.modeOpen, "Send a file to " + conv.name);
-    if (!selected) return;
+    if (!selected || !isCurrent()) return;
     const file = selected.file;
     const {size} = await IOUtils.stat(file.path);
+    if (!isCurrent()) return;
     await chats.offerFile(conv.name, {
       name: file.leafName, size,
       read: (offset, count) => IOUtils.read(file.path, {offset, maxBytes: count}),
     });
   }
 
-  async function accept(conv, id) {
+  function commitFile(staging, {file, replace}) {
+    const source = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
+    source.initWithPath(staging);
+    if (replace && file.exists() && (!file.isFile() || file.isSymlink())) {
+      throw new Error("The selected destination is no longer a regular file.");
+    }
+    if (!replace) file.create(Ci.nsIFile.NORMAL_FILE_TYPE, 0o600);
+    try {
+      // renameTo uses the exact leaf name and rejects an existing directory.
+      source.renameTo(null, file.leafName);
+    } catch (error) {
+      if (!replace && file.isFile() && !file.isSymlink() && !file.fileSize) {
+        try { file.remove(false); } catch {}
+      }
+      throw error;
+    }
+  }
+
+  async function accept(conv, id, isCurrent = () => true) {
     const event = conv.offers?.get(id);
     if (!event) throw new Error("Choose a pending file invitation in this conversation.");
     const chats = conv._account.session.chats;
     const safeName = event.name.replace(/[\\/:*?"<>|\x00-\x1f\x7f]/g, "_").replace(/^\.+|[. ]+$/g, "");
     const selected = await pick(picker.modeSave, "Save file from " + event.sender, safeName || "download");
-    if (!selected) return;
+    if (!selected || !isCurrent()) return;
     const destination = selected.file.path;
     const staging = await IOUtils.createUniqueFile(PathUtils.parent(destination), ".msnp-transfer", 0o600);
     const sink = {
       write: bytes => IOUtils.write(staging, bytes, {mode: "append"}),
-      finish: () => IOUtils.move(staging, destination, {noOverwrite: !selected.replace}),
+      finish: () => commitFile(staging, selected),
       abort: () => IOUtils.remove(staging, {ignoreAbsent: true}),
     };
-    try { await chats.acceptFile(id, sink); }
-    catch (error) { await sink.abort(); throw error; }
+    if (!isCurrent()) { await sink.abort(); return; }
+    await chats.acceptFile(id, sink);
   }
 
   function handle(conv, type, event) {
@@ -52,7 +71,7 @@ globalThis.MsnpFileDialogs = (() => {
       conv.offers.set(id, event);
       conv.writeMessage(event.sender, event.sender + " offered " + event.name + " (" + event.size +
         " bytes). Open Received items to accept or decline.", {system: true});
-    } else if (["offered", "transferring"].includes(event.status)) {
+    } else if (["offered", "transferring", "finalizing"].includes(event.status)) {
       conv.offers.set(id, event);
     } else {
       conv.offers.delete(id);
@@ -190,7 +209,17 @@ globalThis.MsnpFileDialogs = (() => {
     const suffix = type === "emoticon" && payload[0] === 0x89 ? "png" : spec.suffix;
     const selection = await pick(picker.modeSave, "Save Messenger " + spec.title, "messenger-" + id + "." + suffix);
     if (!selection) return;
-    await IOUtils.write(selection.file.path, payload, {mode: selection.replace ? "overwrite" : "create"});
+    if (selection.replace) {
+      const staging = await IOUtils.createUniqueFile(selection.file.parent.path, ".msnp-media", 0o600);
+      try {
+        await IOUtils.write(staging, payload);
+        commitFile(staging, selection);
+      } finally {
+        await IOUtils.remove(staging, {ignoreAbsent: true});
+      }
+    } else {
+      await IOUtils.write(selection.file.path, payload, {mode:"create"});
+    }
     conv.mediaOffers.delete(id);
     MsnpChatControls.refresh();
   }

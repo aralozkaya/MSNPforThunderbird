@@ -31,7 +31,8 @@ globalThis.MsnpSettings = (() => {
     syncPicture: { label: "Sync the profile picture with other Messenger clients", default: true },
     receiveOffline: { label: "Retrieve queued offline messages", default: true },
     port: { label: "Notification server port", default: 1863 },
-    tls: { label: "Connect to the notification server using TLS", default: false },
+    tls: { label: "Use TLS for sign-in and chat connections", default: true },
+    allowPlaintext: { label: "Allow unencrypted sign-in and chat for legacy servers (exposes tickets and messages)", default: false },
   };
   for (const [key, label] of Object.entries(fields)) {
     options[key] = { label, default: presets.crosstalk[key] };
@@ -44,6 +45,9 @@ globalThis.MsnpSettings = (() => {
     }
     if (!config.host || /[\s/?#@]/.test(config.host) || config.port < 1 || config.port > 65535) {
       throw new Error("Enter a notification server and a port between 1 and 65535.");
+    }
+    if (!config.tls && !account.getBool("allowPlaintext")) {
+      throw new Error("TLS is required unless you explicitly allow unencrypted sign-in and chat in Account Settings.");
     }
     for (const key of ["authUrl", "rosterUrl", "rsiUrl", "storageUrl"]) {
       if (["rsiUrl", "storageUrl"].includes(key) && !config[key]) continue;
@@ -70,7 +74,6 @@ globalThis.MsnpSettings = (() => {
     for (const [key, value] of Object.entries({...values, port: 1863})) {
       doc.getElementById(prefix + key).value = value;
     }
-    doc.getElementById(prefix + "tls").checked = false;
   }
 
   function explainAlias(doc, field) {

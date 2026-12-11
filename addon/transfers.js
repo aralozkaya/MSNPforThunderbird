@@ -89,7 +89,7 @@ globalThis.MsnpTransfers = (() => {
       if (confirmation !== null) {
         const done = [...this.manager.calls.values()].find(call => call.bridge === this &&
           call.outgoing && call.finalAck === confirmation && call.transferred === call.size);
-        if (done) {
+        if (done && (v2 || packet.ackSize === done.size)) {
           await this.manager.end(done, "complete");
           await this.bye(done);
         }
@@ -107,8 +107,7 @@ globalThis.MsnpTransfers = (() => {
         const total = v2 ? offset + packet.body.length + packet.remaining : packet.total;
         if (total !== call.size || offset !== call.transferred || offset + packet.body.length > total ||
             (call.packetKey !== undefined && call.packetKey !== (v2 ? packet.number : packet.id))) {
-          await this.manager.end(call, "failed");
-          await this.bye(call);
+            await this.manager.endWithSignal(call, "failed", () => this.bye(call));
           return;
         }
         call.packetKey = v2 ? packet.number : packet.id;
@@ -119,15 +118,13 @@ globalThis.MsnpTransfers = (() => {
           this.manager.progress(call);
           const complete = call.transferred === total;
           if (complete) {
-            await call.sink.finish();
-            if (!this.manager.active(call)) return;
-            await this.manager.end(call, "complete");
+            if (!await this.manager.commit(call)) return;
           }
           if (v2 ? (packet.op & 2) : complete) await this.ack(packet);
           if (complete) await this.bye(call);
         } catch {
-          if (this.manager.active(call)) await this.manager.end(call, "failed");
-          await this.bye(call);
+          if (this.manager.active(call)) await this.manager.endWithSignal(call, "failed", () => this.bye(call));
+          else if (call.status === "failed") await this.bye(call);
         }
         return;
       }
@@ -135,12 +132,24 @@ globalThis.MsnpTransfers = (() => {
       if (v2 ? (packet.flags & ~1) !== 0 : packet.flags !== 0) return;
       if (v2 && (packet.op & 2)) await this.ack(packet);
       const key = v2 ? packet.number : packet.id;
+      const now = Date.now();
+      for (const [id, part] of this.fragments) {
+        if (part.expires <= now) this.fragments.delete(id);
+      }
       let assembly = this.fragments.get(key);
       const start = v2 ? !!(packet.flags & 1) : packet.offset === 0;
       if (start) {
         const total = v2 ? packet.body.length + packet.remaining : packet.total;
-        if (!total || total > 64 * 1024 || this.fragments.size >= 8) return;
-        assembly = {body: new Uint8Array(total), offset: 0, first: packet};
+        if (!total || total > 64 * 1024) return;
+        if (total === packet.body.length) {
+          this.fragments.delete(key);
+          if (!v2) await this.ack(packet);
+          const slp = P.readSLP(packet.body);
+          if (slp) await this.manager.control(this, slp);
+          return;
+        }
+        if (!assembly && this.fragments.size >= 8) return;
+        assembly = {body: new Uint8Array(total), offset: 0, first: packet, expires: now + 30000};
         this.fragments.set(key, assembly);
       }
       if (!assembly) return;
@@ -186,7 +195,13 @@ globalThis.MsnpTransfers = (() => {
     bridge(board, remote, version) {
       const existing = [...this.bridges].find(b => b.board === board && b.remote === remote && b.version === version);
       if (existing) return existing;
-      if (this.bridges.size >= 32) throw new Error("Too many Messenger file transfer connections.");
+      if (this.bridges.size >= 32) {
+        const busy = new Set([...this.calls.values(), ...this.objects.values()].map(call => call.bridge));
+        const idle = [...this.bridges].find(b => !busy.has(b) && !b.queued &&
+          ![...b.fragments.values()].some(part => part.expires > Date.now()));
+        if (!idle) throw new Error("Too many Messenger file transfer connections.");
+        idle.close();
+      }
       const local = this.chats.username + (version === 2 ? ";{" + P.unbrace(this.chats.endpointId).toLowerCase() + "}" : "");
       const bridge = new Bridge(this, board, local, remote, version);
       this.bridges.add(bridge);
@@ -201,8 +216,8 @@ globalThis.MsnpTransfers = (() => {
       const [destination, localDevice] = to.split(";");
       if (user !== sender || destination !== this.chats.username) return;
       if (localDevice && P.unbrace(localDevice) !== P.unbrace(this.chats.endpointId).toLowerCase()) return;
-      const version = P.read2(bytes) ? 2 : P.read1(bytes) ? 1 : 0;
-      if (!version || (version === 2 && !P.GUID.test(P.unbrace(device)))) return;
+      if (device && !P.GUID.test(P.unbrace(device))) return;
+      const version = device ? 2 : 1;
       const remote = version === 2 ? from : user;
       this.bridge(board, remote, version).receive(bytes);
     }
@@ -228,7 +243,7 @@ globalThis.MsnpTransfers = (() => {
     progress(call, force = false) {
       clearTimeout(call.timer);
       call.timer = setTimeout(() => {
-        this.end(call, "failed").then(() => call.bridge.bye(call)).catch(() => {});
+        this.endWithSignal(call, "failed", () => call.bridge.bye(call)).catch(() => {});
       }, call.status === "offered" ? 600000 : 120000);
       if (force || !call.lastUpdate || Date.now() - call.lastUpdate > 250) {
         call.lastUpdate = Date.now();
@@ -237,6 +252,36 @@ globalThis.MsnpTransfers = (() => {
     }
 
     async end(call, status) {
+      if (call.finalization) return call.finalization;
+      return this.retire(call, status);
+    }
+
+    async endWithSignal(call, status, send) {
+      if (call.finalization) return call.finalization;
+      if (!this.active(call)) return;
+      const results = await Promise.allSettled([this.retire(call, status), Promise.resolve().then(send)]);
+      const failure = results.find(result => result.status === "rejected");
+      if (failure) throw failure.reason;
+    }
+
+    commit(call) {
+      if (!this.active(call)) return false;
+      clearTimeout(call.timer);
+      call.status = "finalizing";
+      call.finalization ??= Promise.resolve().then(async () => {
+        try { await call.sink.finish(); }
+        catch (error) {
+          await this.retire(call, "failed");
+          throw error;
+        }
+        await this.retire(call, "complete");
+        return true;
+      });
+      this.publish(call);
+      return call.finalization;
+    }
+
+    async retire(call, status) {
       if (!this.active(call)) return;
       this.calls.delete(call.id);
       clearTimeout(call.timer);
@@ -295,16 +340,15 @@ globalThis.MsnpTransfers = (() => {
         await bridge.reply(slp, "200 OK", "transresp", "Bridge: TCPv1\r\nListening: false\r\n" +
           nonce + ": {00000000-0000-0000-0000-000000000000}");
       } else if (first.startsWith("BYE ")) {
-        const complete = call.outgoing && call.status === "transferring" && call.transferred === call.size;
-        await this.end(call, complete ? "complete" : "cancelled");
+        const unconfirmed = call.outgoing && call.status === "transferring" && call.transferred === call.size;
+        await this.end(call, unconfirmed ? "delivery unconfirmed" : "cancelled");
       } else if (type === sessionType && first.startsWith("MSNSLP/1.0 ") && session === call.session) {
         if (first.startsWith("MSNSLP/1.0 200 ") && call.outgoing && call.status === "offered") {
           call.status = "transferring";
           this.progress(call, true);
           this.sendFile(call).catch(async () => {
             if (!this.active(call)) return;
-            await this.end(call, "failed");
-            await bridge.bye(call).catch(() => {});
+            await this.endWithSignal(call, "failed", () => bridge.bye(call)).catch(() => {});
           });
         } else if (!first.startsWith("MSNSLP/1.0 200 ")) {
           await this.end(call, first.startsWith("MSNSLP/1.0 603 ") ? "declined" : "failed");
@@ -355,7 +399,8 @@ globalThis.MsnpTransfers = (() => {
 
     requestObject(board, meta) {
       if (meta.creator !== board.peer) return Promise.reject(new Error("Messenger object creator does not match its sender."));
-      const pending = [...this.objects.values()].find(c => c.peer === board.peer && c.resolve && c.meta.sha === meta.sha && c.meta.type === meta.type);
+      const pending = [...this.objects.values()].find(c => c.peer === board.peer && c.resolve &&
+        c.meta.sha === meta.sha && c.meta.type === meta.type && c.meta.size === meta.size);
       if (pending) return pending.promise;
       if (this.objects.size >= 8) return Promise.reject(new Error("Too many active Messenger objects."));
       const remote = board.devices.get(board.peer);
@@ -471,12 +516,12 @@ globalThis.MsnpTransfers = (() => {
       try {
         await call.bridge.reply(call, "200 OK");
         if (!call.size && this.active(call)) {
-          await sink.finish();
-          await this.end(call, "complete");
+          await this.commit(call);
           await call.bridge.bye(call);
         }
       } catch (error) {
-        await this.end(call, "failed");
+        if (this.active(call)) await this.endWithSignal(call, "failed", () => call.bridge.bye(call));
+        else if (call.status === "failed") await call.bridge.bye(call).catch(() => {});
         throw error;
       }
     }
@@ -485,9 +530,8 @@ globalThis.MsnpTransfers = (() => {
       const call = this.calls.get(id);
       if (!call) return;
       const decline = !call.outgoing && call.status === "offered";
-      await this.end(call, decline ? "declined" : "cancelled");
-      if (decline) await call.bridge.reply(call, "603 Decline");
-      else await call.bridge.bye(call);
+      await this.endWithSignal(call, decline ? "declined" : "cancelled",
+        () => decline ? call.bridge.reply(call, "603 Decline") : call.bridge.bye(call));
     }
 
     boardClosed(board) {

@@ -40,6 +40,7 @@ globalThis.MsnpConversations = (() => {
   function close() {
     clearTimeout(this.typingExpiry);
     this._account.conversations.delete(this.name);
+    this._account.session?.circles?.closeConversation(this.name);
     this._account.session?.chats?.leave(this.name);
     GenericConvIMPrototype.close.call(this);
   }
@@ -94,6 +95,14 @@ globalThis.MsnpConversations = (() => {
   function handle(account, type, data) {
     if (!data?.conversation || (type === "wink" && !msnpWinkPage)) return;
     const key = data.conversation;
+    if (type === "group-ended") {
+      const closed = account.conversations.get(key);
+      if (closed?.isChat) {
+        closed.left = true;
+        MsnpChatControls.refresh();
+      }
+      return;
+    }
     const conv = get(account, key, key.startsWith("sb:") || key.startsWith("circle:") || type === "group");
     switch (type) {
       case "group":

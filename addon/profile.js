@@ -85,7 +85,10 @@ globalThis.MsnpProfile = (() => {
     try {
       const response = await fetch(location, { credentials: "omit", referrerPolicy: "no-referrer", redirect: "error",
         cache: "no-store", signal: controller.signal });
-      if (!response.ok || Number(response.headers.get("content-length")) > maxBytes) throw new Error();
+      if (!response.ok || Number(response.headers.get("content-length")) > maxBytes) {
+        cancel();
+        throw new Error();
+      }
       const reader = response.body.getReader();
       const chunks = [];
       let size = 0;
@@ -162,11 +165,16 @@ globalThis.MsnpProfile = (() => {
   async function setAvatar(options) {
     const { profileId, expressionId, photoId, bytes } = options;
     if (bytes === null) {
-      if (!photoId) return;
+      if (!photoId) {
+        if (options.avatarUrl || options.avatarUnavailable) throw new Error("The server picture has no removable photo ID.");
+        return;
+      }
       if (!expressionId) throw new Error("Load the photo's storage profile before removing it.");
       await call(options, "DeleteRelationships", `<sourceHandle><ResourceID>${escape(expressionId)}</ResourceID></sourceHandle>
         <targetHandles><ObjectHandle><ResourceID>${escape(photoId)}</ResourceID></ObjectHandle></targetHandles>`);
-      if ((await read(options)).avatarUrl) throw new Error("The storage service retained the display picture.");
+      if (options.canContinue && !options.canContinue()) return;
+      const updated = await read(options);
+      if (updated.avatarUrl || updated.avatarUnavailable) throw new Error("The storage service retained the display picture.");
       return;
     }
     if (!photoId && !profileId) throw new Error("Load the storage profile before adding a photo.");

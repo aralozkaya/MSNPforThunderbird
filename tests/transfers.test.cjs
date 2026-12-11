@@ -45,6 +45,38 @@ for (const version of [1, 2]) {
       assert.ok(events.some(([name,state])=>name==="fileState" && state.id===declined &&
         state.outgoing && state.status==="declined"));
 
+      const rejected = await send.offer(boardA, {
+        name:"write-failure.txt", size:data.length, read:async (offset,count)=>data.subarray(offset,offset+count),
+      });
+      await flush();
+      await receive.accept(rejected, {
+        write: async () => {},
+        finish: async () => { throw new Error("Destination disappeared"); },
+        abort: async () => { throw new Error("Cleanup failed"); },
+      });
+      await flush();
+      const terminal = id => events.filter(([kind,state]) => kind === "fileState" && state.id === id);
+      assert.ok(terminal(rejected).some(([,state])=>state.outgoing && state.status === "delivery unconfirmed"));
+      assert.ok(terminal(rejected).some(([,state])=>!state.outgoing && state.status === "failed"));
+
+      const racing = await send.offer(boardA, {
+        name:"saving.txt", size:data.length, read:async (offset,count)=>data.subarray(offset,offset+count),
+      });
+      await flush();
+      let release;
+      await receive.accept(racing, {
+        write: async () => {},
+        finish: () => new Promise(resolve => { release = resolve; }),
+        abort: async () => assert.fail("A finalizing file should never be removed"),
+      });
+      await flush();
+      assert.equal(typeof release, "function");
+      const cancel = receive.cancel(racing);
+      release();
+      await cancel;
+      await flush();
+      assert.ok(terminal(racing).some(([,state])=>!state.outgoing && state.status === "complete"));
+      assert.ok(!terminal(racing).some(([,state])=>state.status === "cancelled"));
     } finally {
       send.boardClosed(boardA);
       receive.boardClosed(boardB);

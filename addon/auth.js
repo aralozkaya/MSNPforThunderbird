@@ -32,14 +32,15 @@ globalThis.MsnpSoap = (() => {
     }
     signal?.addEventListener("abort", abort, { once: true });
     const timeout = setTimeout(abort, 30000);
+    let response;
+    const httpError = () => Object.assign(new Error(`The Messenger service returned HTTP ${response.status}.`), {
+      status: response.status, code: "SOAP_HTTP",
+    });
     try {
-      const response = await fetch(url.href, {
+      response = await fetch(url.href, {
         method: "POST", headers: { "Content-Type": "text/xml; charset=utf-8", SOAPAction: action },
         credentials: "omit", cache: "no-store", redirect: "error", referrerPolicy: "no-referrer",
         body, signal: controller.signal,
-      });
-      const httpError = () => Object.assign(new Error(`The Messenger service returned HTTP ${response.status}.`), {
-        status: response.status, code: "SOAP_HTTP",
       });
       if (!response.ok && !/xml/i.test(response.headers.get("content-type") || "")) throw httpError();
       const reader = response.body.getReader();
@@ -80,11 +81,14 @@ globalThis.MsnpSoap = (() => {
       return soapBody;
     } catch (error) {
       if (error.code === "SOAP_HTTP" || error.code === "auth") {
+        abort();
         throw error;
       }
       if (controller.signal.aborted) {
         throw new Error(signal?.aborted ? "Request cancelled." : "The Messenger service timed out.");
       }
+      abort();
+      if (response && !response.ok) throw httpError();
       throw new Error("The Messenger service could not be reached or returned an invalid SOAP reply.");
     } finally {
       clearTimeout(timeout);

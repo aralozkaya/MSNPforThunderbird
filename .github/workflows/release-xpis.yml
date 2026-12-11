@@ -19,6 +19,10 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  scan-release:
+    if: github.event_name == 'release'
+    uses: ./.github/workflows/dependency-security.yml
+
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -57,7 +61,7 @@ jobs:
 
   publish:
     if: github.event_name == 'release'
-    needs: build
+    needs: [build, scan-release]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

@@ -40,7 +40,8 @@ globalThis.MsnpAccount = (() => {
       try { endpoints = MsnpSettings.read(this); }
       catch (err) { this.finish(Ci.prplIAccount.ERROR_INVALID_SETTINGS, err.message); return; }
       const authOrigin = new URL(endpoints.authUrl).origin;
-      if (nativeLogin && this.prefs.getStringPref("credentialOrigin", "") !== authOrigin) {
+      if (nativeLogin && (!password || this.prefs.getStringPref("credentialOrigin", "") !== authOrigin ||
+          this.imAccount.connectionErrorReason === Ci.prplIAccount.ERROR_AUTHENTICATION_FAILED)) {
         const entry = { value: "" };
         const remember = { value: false };
         if (!Services.prompt.promptPassword(null, "Messenger sign-in",
@@ -74,8 +75,17 @@ globalThis.MsnpAccount = (() => {
         onError: err => { if (this.session === session) this.failed(err); },
       });
       this.session = session;
+      const statusObserver = {observe: (subject, topic) => {
+        if (topic === "status-changed" && this.session === session && subject.statusType !== status.STATUS_OFFLINE) {
+          this.observe(subject, topic);
+        }
+      }};
+      info.addObserver?.(statusObserver);
+      this.stopPendingStatus = () => info.removeObserver?.(statusObserver);
       session.connect().then(() => {
         if (this.session === session) {
+          this.stopPendingStatus();
+          this.stopPendingStatus = null;
           this.reportConnected();
           this.refreshDisplayName();
           MsnpChatControls.refresh();
@@ -127,7 +137,7 @@ globalThis.MsnpAccount = (() => {
           }
         })
         .catch(error => {
-          if (session !== this.session) return;
+          if (session !== this.session || revision !== this.pictureRevision) return;
           this.WARN("Could not synchronize the Messenger profile picture: " + error.message);
           const win = Services.wm.getMostRecentWindow("mail:3pane");
           if (showError && win) Services.prompt.alert(win, "Messenger display picture", error.message);
@@ -167,6 +177,8 @@ globalThis.MsnpAccount = (() => {
     finish(reason, message) {
       const session = this.session;
       this.session = null;
+      this.stopPendingStatus?.();
+      this.stopPendingStatus = null;
       clearInterval(this.avatarTimer);
       this.avatarQueue.clear();
       this.avatarDownloads.clear();
@@ -232,14 +244,14 @@ globalThis.MsnpAccount = (() => {
       if (!buddy || !descriptor) throw new Error("This contact did not publish a display picture.");
       if (MsnpMedia.descriptor(descriptor).type !== 3) throw new Error("Expected a Messenger display picture.");
       const previous = this.avatarDownloads.get(email);
-      if (previous?.descriptor === descriptor) return previous.task;
+      if (previous?.descriptor === descriptor && previous.buddy === buddy) return previous.task;
       const task = (async () => {
         const bytes = await session.chats.requestObject(email, descriptor, {background});
         if (session !== this.session || descriptor !== this.contacts.get(email)?.avatarDescriptor ||
             buddy !== this.buddies.get(email)) return;
         buddy.buddyIconFilename = MsnpProfile.raster(bytes).dataURI;
       })();
-      this.avatarDownloads.set(email, {descriptor, task});
+      this.avatarDownloads.set(email, {descriptor, buddy, task});
       try { await task; }
       finally {
         if (this.avatarDownloads.get(email)?.task === task) this.avatarDownloads.delete(email);
@@ -273,10 +285,21 @@ globalThis.MsnpAccount = (() => {
       const contact = { ...previous, ...update };
       this.contacts.set(key, contact);
       let buddy = this.buddies.get(key);
+      const newBuddy = !buddy;
       if ((contact.listMask & 16) && !this.requests.has(key)) {
         this.requests.add(key);
-        const respond = accept => this.session?.respondToContactRequest(key, accept)?.catch(error =>
-          this.createConversation(key).writeMessage("", error.message, { system: true, error: true }));
+        const session = this.session;
+        const respond = async accept => {
+          if (!session || session !== this.session || !(this.contacts.get(key)?.listMask & 16)) return;
+          try { await session.respondToContactRequest(key, accept); }
+          catch (error) {
+            if (session !== this.session) return;
+            this.requests.delete(key);
+            const current = session.contacts.get(key);
+            if (current?.listMask & 16) this.updateContact(current);
+            this.createConversation(key).writeMessage("", error.message, { system: true, error: true });
+          }
+        };
         this.addBuddyRequest(key, () => respond(true), () => respond(false));
       } else if (!(contact.listMask & 16)) {
         this.requests.delete(key);
@@ -298,7 +321,7 @@ globalThis.MsnpAccount = (() => {
       if (update.avatarDescriptor === null && buddy.buddyIconFilename) buddy.buddyIconFilename = "";
       buddy.serverAlias = contact.name || key;
       buddy.setStatus(statuses[contact.status] ?? status.STATUS_OFFLINE, contact.text || "");
-      if (previous?.avatarDescriptor !== contact.avatarDescriptor || previous?.status === "FLN") {
+      if (newBuddy || previous?.avatarDescriptor !== contact.avatarDescriptor || previous?.status === "FLN") {
         this.queueContactPicture(key, contact);
       }
     },

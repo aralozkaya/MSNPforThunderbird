@@ -45,15 +45,17 @@ globalThis.MsnpCircles = (() => {
 
     has(key) { return this.groups.has(groupKey(key)); }
     get(key) { return this.groups.get(groupKey(key)); }
+    closeConversation(key) { if (key.startsWith("circle:")) this.open.delete(groupKey(key)); }
 
     async subscribe() {
-      if (!this.ticket) return;
-      if (this.ticket !== this.authenticatedTicket) {
-        const ticket = btoa(Array.from(utf8.encode(this.ticket), b => String.fromCharCode(b)).join(""));
+      while (this.ticket && this.ticket !== this.authenticatedTicket) {
+        const submitted = this.ticket;
+        const ticket = btoa(Array.from(utf8.encode(submitted), b => String.fromCharCode(b)).join(""));
         const reply = await this.session.ns.request("USR", ["SHA", "A", ticket]);
         if (reply.args[1] !== "OK") throw new Error("Messenger rejected the Circle ticket.");
-        this.authenticatedTicket = this.ticket;
+        this.authenticatedTicket = submitted;
       }
+      if (!this.ticket) return;
       const groups = [...this.groups.values()].filter(c => !this.subscribed.has(groupKey(c.email)));
       for (let i = 0; i < groups.length; i += 100) {
         const batch = groups.slice(i, i + 100);

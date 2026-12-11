@@ -192,6 +192,7 @@
       this.chunks.clear();
       this.owner.transfers?.boardClosed(this);
       this.owner.boards.delete(this);
+      if (this.key?.startsWith("sb:")) this.owner.emit("group-ended", {conversation: this.key});
       this.socket?.close();
     }
 
@@ -433,7 +434,8 @@
     }
 
     leave(conversation) {
-      this.find(conversation.toLowerCase())?.close();
+      const key = conversation.toLowerCase();
+      for (const board of this.boards) if (board.key === key) board.close();
     }
 
     close() {

@@ -134,7 +134,7 @@ globalThis.MsnpOffline = (() => {
           conversation: sender, sender, text: decoded, offline: true, remoteId: id,
           time: Number.isFinite(stamp) ? Math.floor(stamp / 1000) : undefined,
         });
-        if (delivered !== true) return;
+        if (delivered !== true) throw new Error("Offline message delivery was not confirmed.");
         this.delivered.add(id);
       }
       if (this.closed) return;

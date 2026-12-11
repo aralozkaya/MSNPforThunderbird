@@ -27,8 +27,14 @@ globalThis.MsnpChatControls = (() => {
     const container = doc.getElementById("conversationsBox");
     if (!container || windows.has(win)) return;
     const rows = new Map();
+    const targets = new Map();
+    const targetObserver = {observe(subject, topic) {
+      if (topic === "target-prpl-conversation-changed") win.queueMicrotask(refresh);
+    }};
 
     function setup(view, conv) {
+      const isCurrent = () => view.isConnected && view.conv?.target?.wrappedJSObject === conv &&
+        conv._account.connected && !(conv.isChat && conv.left);
       const row = doc.createXULElement("hbox");
       row.classList.add("msnp-chat-controls");
       row.setAttribute("align", "center");
@@ -40,7 +46,7 @@ globalThis.MsnpChatControls = (() => {
         if (key) node.dataset.msnpAction = key;
         if (action) {
           node.addEventListener("command", async event => {
-            if (event.target !== node || !conv._account.connected) return;
+            if (event.target !== node || !isCurrent()) return;
             node.disabled = true;
             try { await action(); }
             catch (error) { conv.writeMessage("", error.message, {system: true, error: true}); }
@@ -59,7 +65,7 @@ globalThis.MsnpChatControls = (() => {
       }
       const session = () => conv._account.session;
       const circle = conv.name.startsWith("circle:");
-      if (!conv.isChat) button("Send file", "sendfile", () => MsnpFileDialogs.offer(conv));
+      if (!conv.isChat) button("Send file", "sendfile", () => MsnpFileDialogs.offer(conv, isCurrent));
       button("Nudge", "nudge", () => MsnpConversations.channel(conv).sendNudge(conv.name));
       const picker = element(row, "panel");
       picker.setAttribute("aria-label", "Messenger emoticons");
@@ -107,7 +113,7 @@ globalThis.MsnpChatControls = (() => {
         }
         choice.addEventListener("click", () => {
           const input = view.inputBox;
-          if (!conv._account.connected || !input || input.disabled || input.readOnly) return;
+          if (!isCurrent() || !input || input.disabled || input.readOnly) return;
           const {selectionStart, selectionEnd, value} = input;
           const left = selectionStart && !/\s/.test(value[selectionStart - 1]) ? " " : "";
           const right = selectionEnd < value.length && !/[\s.,!?;:]/.test(value[selectionEnd]) ? " " : "";
@@ -188,13 +194,18 @@ globalThis.MsnpChatControls = (() => {
       menuItem(more, "Messenger devices", "devices", () => manageDevices(conv, win));
       const [received, items] = menuButton("Received items", "received");
       items.addEventListener("popupshowing", event => {
-        if (event.target !== items) return;
+        if (event.target !== items || !isCurrent()) return;
         items.replaceChildren();
         const fileActions = (entry, itemId) => {
+          if (entry.status === "finalizing") {
+            const progress = menuItem(items, "Saving " + entry.name + "…");
+            progress.disabled = true;
+            return;
+          }
           const menu = element(items, "menu", entry.name);
           const actions = element(menu, "menupopup");
           if (entry.status === "offered" && !entry.outgoing) {
-            menuItem(actions, "Accept", "acceptfile", () => MsnpFileDialogs.accept(conv, itemId));
+            menuItem(actions, "Accept", "acceptfile", () => MsnpFileDialogs.accept(conv, itemId, isCurrent));
           }
           const label = entry.status === "offered" && !entry.outgoing ? "Decline" : "Cancel";
           menuItem(actions, label, "cancelfile", () => session().chats.cancelFile(conv.name, itemId));
@@ -220,13 +231,23 @@ globalThis.MsnpChatControls = (() => {
     }
 
     function refresh() {
+      if (!windows.has(win)) return;
+      for (const [view, conversation] of targets) {
+        if (view.isConnected && view.conv === conversation) continue;
+        conversation.removeObserver(targetObserver);
+        targets.delete(view);
+      }
       for (const [view, {row, conv}] of rows) {
-        if (!view.isConnected || view.conv?.target?.id !== conv.id) {
+        if (!view.isConnected || view.conv?.target?.wrappedJSObject !== conv) {
           row.remove();
           rows.delete(view);
         }
       }
       for (const view of container.querySelectorAll("chat-conversation")) {
+        if (view.conv && !targets.has(view)) {
+          view.conv.addObserver(targetObserver);
+          targets.set(view, view.conv);
+        }
         const current = view.conv?.target;
         if (current?.account?.protocol.id === "prpl-msnp18" && !rows.has(view)) {
           setup(view, current.wrappedJSObject);
@@ -245,6 +266,8 @@ globalThis.MsnpChatControls = (() => {
     observer.observe(container, {childList: true, subtree: true});
     windows.set(win, {refresh, stop() {
       observer.disconnect();
+      for (const conversation of targets.values()) conversation.removeObserver(targetObserver);
+      targets.clear();
       for (const {row} of rows.values()) row.remove();
       rows.clear();
     }});

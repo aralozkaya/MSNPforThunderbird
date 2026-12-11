@@ -8,6 +8,7 @@ import json
 import re
 import subprocess
 import tarfile
+import tempfile
 from urllib.request import urlopen
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -50,6 +51,29 @@ def ruffle_files(source, version):
     return ("ruffle.js", *wasm, "LICENSE_APACHE", "LICENSE_MIT")
 
 
+def verified_bundle(path, url, integrity):
+    def matches(data):
+        return "sha512-" + base64.b64encode(hashlib.sha512(data).digest()).decode() == integrity
+
+    if path.exists():
+        bundle = path.read_bytes()
+        if matches(bundle):
+            return bundle
+    with urlopen(url, timeout=30) as response:
+        bundle = response.read(20 * 1024 * 1024 + 1)
+    if not matches(bundle):
+        raise ValueError(f"Unexpected package checksum for {path.name}")
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as staging:
+        temporary = Path(staging.name)
+        try:
+            staging.write(bundle)
+            staging.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return bundle
+
+
 def wink_assets():
     cache = ROOT / ".build" / "dependencies"
     cache.mkdir(parents=True, exist_ok=True)
@@ -65,14 +89,7 @@ def wink_assets():
         url = f"https://registry.npmjs.org/{package}/-/{filename}"
         integrity = lock["node_modules/" + package]["integrity"]
         path = cache / url.rsplit("/", 1)[1]
-        if path.exists():
-            bundle = path.read_bytes()
-        else:
-            with urlopen(url, timeout=30) as response:
-                bundle = response.read(20 * 1024 * 1024 + 1)
-        if "sha512-" + base64.b64encode(hashlib.sha512(bundle).digest()).decode() != integrity:
-            raise ValueError(f"Unexpected package checksum for {folder}")
-        path.write_bytes(bundle)
+        bundle = verified_bundle(path, url, integrity)
         with tarfile.open(fileobj=io.BytesIO(bundle), mode="r:gz") as source:
             metadata = json.load(source.extractfile("package/package.json"))
             if (metadata["name"], metadata["version"]) != (package, version):
@@ -100,7 +117,10 @@ def default_winks(catalog):
                 or hashlib.sha256(data).hexdigest() != entry["sha256"]):
             raise ValueError(f"Unexpected default wink archive: {filename}")
         assets.append(("default-winks/" + filename, data))
-    return [*assets, ("wink-defaults.json", json.dumps(entries).encode())]
+    index = json.dumps(entries, ensure_ascii=False).encode("utf-8")
+    if len(index) > 512 * 1024:
+        raise ValueError("The default wink catalog exceeds the add-on's 512 KiB limit")
+    return [*assets, ("wink-defaults.json", index)]
 
 
 def emoticon_art(directory):

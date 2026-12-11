@@ -68,6 +68,7 @@ globalThis.MsnpProfileSync = (() => {
     let profile, incoming;
     try {
       profile = await MsnpProfile.read(options);
+      if (!live()) return;
       const avatar = profile.avatarUrl && await MsnpProfile.readAvatar({...options, ...profile});
       if (profile.avatarUnavailable || (profile.avatarUrl && !avatar)) {
         throw new Error("The server picture could not be read.");
@@ -79,8 +80,10 @@ globalThis.MsnpProfileSync = (() => {
     }
     const remoteHash = await hash(incoming);
     if (!live()) return;
-    const saved = JSON.parse(prefs.getStringPref("pictureSyncBaseline", "null"));
-    const baseline = saved?.url === options.url ? saved : null;
+    let saved;
+    try { saved = JSON.parse(prefs.getStringPref("pictureSyncBaseline", "null")); } catch {}
+    const baseline = saved?.url === options.url && typeof saved.local === "string" &&
+      typeof saved.remote === "string" ? saved : null;
     let choice = decision(localHash, remoteHash, baseline, prefs.prefHasUserValue("pictureChosen"));
     const conflict = JSON.stringify([options.url, localHash, remoteHash, baseline]);
     if (choice === "ask") {
@@ -101,7 +104,7 @@ globalThis.MsnpProfileSync = (() => {
       nextLocal = remoteHash;
       selected = incoming;
     } else if (choice === "local") {
-      await MsnpProfile.setAvatar({...options, ...profile, bytes});
+      await MsnpProfile.setAvatar({...options, ...profile, bytes, canContinue: live});
       if (!live()) return;
       nextRemote = localHash;
     }
