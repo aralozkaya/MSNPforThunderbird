@@ -1,0 +1,23 @@
+{
+  "manifest_version": 2,
+  "name": "MSNP account lifecycle probe",
+  "version": "1.0",
+  "description": "Exercises Thunderbird's chat account lifecycle with a local-only provider.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "msnp-lifecycle-probe@example.invalid",
+      "strict_min_version": "153.0"
+    }
+  },
+  "experiment_apis": {
+    "msnpProbe": {
+      "schema": "schema.json",
+      "parent": {
+        "scopes": ["addon_parent"],
+        "script": "provider.js",
+        "events": ["startup"],
+        "paths": [["msnpProbe"]]
+      }
+    }
+  }
+}

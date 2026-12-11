@@ -1,0 +1,71 @@
+name: Update Ruffle
+
+on:
+  schedule:
+    - cron: '43 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-ruffle
+  cancel-in-progress: false
+
+jobs:
+  stable-release:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Pin the latest stable source and matching npm package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh api repos/ruffle-rs/ruffle/releases/latest --jq .tag_name)
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Expected a stable Ruffle release tag, received $tag"
+            exit 1
+          fi
+          version=${tag#v}
+          current=$(node -p 'require("./package.json").dependencies["@ruffle-rs/ruffle"]')
+          # A stable release can replace an interim security nightly once it reaches that version.
+          required="${current%%-*}"
+          if [[ "$(printf '%s\n' "$version" "$required" | sort -V | tail -1)" != "$version" ]]; then
+            echo "Keeping Ruffle $current until stable reaches $required"
+            exit 0
+          fi
+          ref="refs/tags/$tag"
+          source=$(git ls-remote --exit-code https://github.com/ruffle-rs/ruffle.git "$ref" "$ref^{}" |
+            awk '$2 ~ /\^\{\}$/ { peeled=$1; next } { direct=$1 } END { print (peeled ? peeled : direct) }')
+          if [[ "$current" != "$version" ]]; then
+            npm install --package-lock-only --ignore-scripts --no-audit --no-fund --save-exact "@ruffle-rs/ruffle@$version"
+          fi
+          git update-index --cacheinfo "160000,$source,third_party/ruffle"
+          python3 build.py --with-winks
+          node --test tests/*.test.cjs
+      - name: Open or update the Ruffle pull request
+        id: pr
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8
+        with:
+          branch: codex/update-ruffle
+          delete-branch: true
+          commit-message: Update Ruffle source and verified web runtime
+          title: Update Ruffle to the latest stable release
+          body: Updates the Ruffle submodule and locks the corresponding npm runtime. The build verifies SHA-512 integrity and the source commit and version embedded in the runtime.
+          add-paths: |
+            third_party/ruffle
+            package.json
+            package-lock.json
+      - name: Scan the proposed dependency versions
+        if: steps.pr.outputs.pull-request-operation == 'created' || steps.pr.outputs.pull-request-operation == 'updated'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run dependency-security.yml --ref codex/update-ruffle

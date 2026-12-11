@@ -1,0 +1,35 @@
+name: Dependency security
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  vulnerability-scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read the pinned Ruffle Rust dependency inventory
+        run: |
+          commit=$(git rev-parse HEAD:third_party/ruffle)
+          mkdir -p .build
+          curl --fail --silent --show-error --retry 3 \
+            "https://raw.githubusercontent.com/ruffle-rs/ruffle/$commit/Cargo.lock" -o .build/Cargo.lock
+      - name: Scan npm packages and the Ruffle Rust lockfile
+        uses: google/osv-scanner-action/osv-scanner-action@32d3cd482bdadfb38b186c0ad1b031902d55d932 # v2.7.1
+        with:
+          scan-args: |-
+            --config=.github/osv-scanner.toml
+            --lockfile=package-lock.json
+            --lockfile=.build/Cargo.lock

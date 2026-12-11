@@ -1,0 +1,12 @@
+# RustSec lists these as unmaintained without a specific security defect.
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+reason = "Maintenance notice for chrono. Keep scanning chrono for security advisories."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0542"
+reason = "Maintenance notice for humantime in the upstream workspace. Keep scanning humantime for security advisories."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0192"
+reason = "Maintenance notice for ttf-parser. Keep scanning ttf-parser for security advisories."

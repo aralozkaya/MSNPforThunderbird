@@ -1,0 +1,9 @@
+[
+  {
+    "namespace": "msnp18",
+    "description": "Registers the Messenger 2009 chat protocol and provides the local wink player.",
+    "functions": [
+      {"name":"takeWink","type":"function","async":true,"parameters":[{"name":"key","type":"string"}]}
+    ]
+  }
+]

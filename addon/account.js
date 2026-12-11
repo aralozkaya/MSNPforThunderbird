@@ -1,0 +1,354 @@
+"use strict";
+
+globalThis.MsnpAccount = (() => {
+  const { GenericAccountPrototype, GenericAccountBuddyPrototype } =
+    ChromeUtils.importESModule("resource:///modules/jsProtoHelper.sys.mjs");
+  const { IMServices } = ChromeUtils.importESModule("resource:///modules/IMServices.sys.mjs");
+  const status = Ci.imIStatusInfo;
+  const avatarInterval = 10 * 60 * 1000;
+  const statuses = {
+    NLN: status.STATUS_AVAILABLE, BSY: status.STATUS_UNAVAILABLE, PHN: status.STATUS_UNAVAILABLE,
+    AWY: status.STATUS_AWAY, BRB: status.STATUS_AWAY, LUN: status.STATUS_AWAY,
+    IDL: status.STATUS_IDLE, FLN: status.STATUS_OFFLINE, HDN: status.STATUS_INVISIBLE,
+  };
+  function presence(info) {
+    return Object.keys(statuses).find(key => statuses[key] === info.statusType) || "NLN";
+  }
+
+  const buddyPrototype = {
+    __proto__: GenericAccountBuddyPrototype,
+    get canSendMessage() { return this._account.connected; },
+    createConversation() { return this._account.createConversation(this.userName); },
+    remove() { this._account.editContact("remove", this.userName); },
+  };
+
+  const accountPrototype = {
+    __proto__: GenericAccountPrototype,
+    get normalizedName() {
+      // Thunderbird also uses this key for saved passwords and chat history.
+      return this.name.toLowerCase() + "." + this.imAccount.id;
+    },
+    connect() { this.startSession(this.imAccount.password, true); },
+    startSession(password, nativeLogin = false) {
+      if (this.session || this.connecting || this.connected) return;
+      const retryingAuth = this.imAccount.connectionErrorReason === Ci.prplIAccount.ERROR_AUTHENTICATION_FAILED;
+      this.reportConnecting();
+      if (!this.provider.active) {
+        this.finish(Ci.prplIAccount.ERROR_OTHER_ERROR, "Restart Thunderbird to load the enabled Messenger add-on.");
+        return;
+      }
+      let endpoints;
+      try { endpoints = MsnpSettings.read(this); }
+      catch (err) { this.finish(Ci.prplIAccount.ERROR_INVALID_SETTINGS, err.message); return; }
+      const authOrigin = new URL(endpoints.authUrl).origin;
+      if (this.reconnectPassword?.origin !== authOrigin || retryingAuth) this.reconnectPassword = null;
+      if (nativeLogin) {
+        password = this.reconnectPassword?.value ||
+          (this.prefs.getStringPref("credentialOrigin", "") === authOrigin && !retryingAuth ? password : "");
+      }
+      if (nativeLogin && !password) {
+        const entry = { value: "" };
+        const remember = { value: false };
+        if (!Services.prompt.promptPassword(null, "Messenger sign-in",
+          "Enter your Messenger password for " + authOrigin + ".", entry, "Save password", remember) || !entry.value) {
+          this.finish(Ci.prplIAccount.ERROR_INVALID_SETTINGS, "Enter a password for the configured sign-in service.");
+          return;
+        }
+        password = entry.value;
+        this.reconnectPassword = {origin: authOrigin, value: password};
+        if (remember.value) this.rememberForOrigin(authOrigin, password);
+      }
+      if (!this.prefs.prefHasUserValue("deviceId")) {
+        this.prefs.setStringPref("deviceId", Services.uuid.generateUUID().toString());
+      }
+      const info = this.imAccount.statusInfo;
+      const session = new MsnpSession({
+        username: this.name, password, endpoints,
+        deviceId: this.prefs.getStringPref("deviceId"), displayName: this.effectiveDisplayName(),
+        receiptStore: endpoints.rsiUrl ? MsnpOffline.receipts(this.imAccount.id, endpoints.rsiUrl) : null,
+        fetchOffline: this.getBool("receiveOffline"),
+        initialStatus: presence(info), initialText: info.statusText || "",
+        onState: stage => { if (this.session === session && this.connecting) this.reportConnecting(stage); },
+        onRoster: contacts => {
+          if (this.session !== session) return;
+          const forward = new Set(contacts.map(contact => this.normalize(contact.email)));
+          for (const email of this.buddies.keys()) {
+            if (!forward.has(email)) this.updateContact({ email, removed: true, listMask: 0 });
+          }
+        },
+        onContact: contact => { if (this.session === session) this.updateContact(contact); },
+        onChat: (type, data) => { return this.session === session && MsnpConversations.handle(this, type, data); },
+        onError: err => { if (this.session === session) this.failed(err); },
+      });
+      this.session = session;
+      const statusObserver = {observe: (subject, topic) => {
+        if (topic === "status-changed" && this.session === session && subject.statusType !== status.STATUS_OFFLINE) {
+          this.observe(subject, topic);
+        }
+      }};
+      info.addObserver?.(statusObserver);
+      this.stopPendingStatus = () => info.removeObserver?.(statusObserver);
+      session.connect().then(() => {
+        if (this.session === session) {
+          this.stopPendingStatus();
+          this.stopPendingStatus = null;
+          this.reportConnected();
+          this.refreshDisplayName();
+          MsnpChatControls.refresh();
+          this.refreshContactPictures();
+          this.avatarTimer = setInterval(() => {
+            this.refreshContactPictures();
+            if (this.getBool("syncPicture")) this.refreshOwnPicture();
+          }, avatarInterval);
+          this.refreshOwnPicture();
+        }
+      }, err => { if (this.session === session) this.failed(err); });
+    },
+    effectiveDisplayName() {
+      return this.imAccount.alias?.trim() || IMServices.core.globalUserStatus.displayName?.trim() || this.name;
+    },
+    refreshDisplayName() {
+      if (!this.connected || !this.session) return;
+      this.session.setDisplayName(this.effectiveDisplayName()).catch(err => this.WARN(err.message));
+    },
+    queueGlobalPicture() {
+      if (!this.prefs.prefHasUserValue("overridePicture")) this.pictureSelectionChanged();
+    },
+    async selectPicture(bytes) {
+      if (bytes === undefined) this.prefs.clearUserPref("overridePicture");
+      else this.prefs.setStringPref("overridePicture", bytes ? MsnpMedia.base64(MsnpProfile.raster(bytes).bytes) : "");
+      this.pictureSelectionChanged();
+      await this.profileWrites;
+    },
+    pictureSelectionChanged() {
+      this.prefs.setBoolPref("pictureChosen", true);
+      this.deferredPictureConflict = null;
+      this.pictureRevision++;
+      this.refreshOwnPicture(true);
+    },
+    setBool(name) {
+      if (name !== "syncPicture") return;
+      this.pictureRevision++;
+      this.deferredPictureConflict = null;
+      this.refreshOwnPicture(true);
+    },
+    refreshOwnPicture(showError = false) {
+      const session = this.session;
+      if (!this.connected || !session) return;
+      const revision = this.pictureRevision;
+      this.profileWrites = this.profileWrites
+        .then(() => {
+          if (session === this.session && revision === this.pictureRevision) {
+            return MsnpProfileSync.sync(this, session, revision);
+          }
+        })
+        .catch(error => {
+          if (session !== this.session || revision !== this.pictureRevision) return;
+          this.WARN("Could not synchronize the Messenger profile picture: " + error.message);
+          const win = Services.wm.getMostRecentWindow("mail:3pane");
+          if (showError && win) Services.prompt.alert(win, "Messenger display picture", error.message);
+        });
+    },
+    async rememberForOrigin(origin, password) {
+      const marker = {};
+      this.pendingPasswordSave = marker;
+      const realm = "im://" + this.protocol.id;
+      const key = this.normalizedName;
+      this.prefs.clearUserPref("credentialOrigin");
+      Services.prefs.savePrefFile(null);
+      this.imAccount.password = password;
+      try {
+        for (let attempt = 0; attempt < 20 && this.pendingPasswordSave === marker; attempt++) {
+          const logins = await Services.logins.searchLoginsAsync({origin: realm, httpRealm: realm});
+          if (this.pendingPasswordSave !== marker) return;
+          if (logins.some(login => login.username === key && login.password === password)) {
+            if (new URL(MsnpSettings.read(this).authUrl).origin === origin) {
+              this.prefs.setStringPref("credentialOrigin", origin);
+            }
+            return;
+          }
+          await new Promise(resolve => setTimeout(resolve, 100));
+        }
+      } catch {
+        // Leave the password unbound when storage or settings verification fails.
+      }
+    },
+    failed(error) {
+      const auth = error?.code === "auth" || error?.code === "authentication" || error?.code === 911;
+      if (auth) this.reconnectPassword = null;
+      this.finish(auth ? Ci.prplIAccount.ERROR_AUTHENTICATION_FAILED : error?.code === "remote-signout"
+        ? Ci.prplIAccount.ERROR_OTHER_ERROR : Ci.prplIAccount.ERROR_NETWORK_ERROR,
+        error?.message || "Messenger connection failed.");
+    },
+    disconnect() { this.finish(Ci.prplIAccount.NO_ERROR, ""); },
+    finish(reason, message) {
+      const session = this.session;
+      this.session = null;
+      this.stopPendingStatus?.();
+      this.stopPendingStatus = null;
+      clearInterval(this.avatarTimer);
+      this.avatarQueue.clear();
+      this.avatarDownloads.clear();
+      this.reportDisconnecting(reason, message);
+      try { session?.disconnect(); }
+      finally {
+        for (const buddy of this.buddies.values()) buddy.setStatus(status.STATUS_OFFLINE, "");
+        for (const conv of this.conversations.values()) {
+          conv.offers?.clear();
+          if (conv.isChat) conv.left = true;
+        }
+        this.requests.clear();
+        this.reportDisconnected();
+        MsnpChatControls.refresh();
+      }
+    },
+    observe(subject, topic) {
+      if (topic === "status-changed" && this.session) {
+        const session = this.session;
+        Promise.resolve(session.setPresence(presence(subject), subject.statusText || "")).catch(err => {
+          if (this.session === session) this.failed(err);
+        });
+      }
+    },
+    createConversation(name) {
+      const key = this.normalize(name);
+      const isCircle = this.session?.circles?.has(key) || this.contacts.get(key)?.networkId === 9;
+      return MsnpConversations.get(this, isCircle ? "circle:" + key : key, isCircle);
+    },
+    refreshContactPictures() {
+      for (const [email, contact] of this.contacts) this.queueContactPicture(email, contact);
+    },
+    queueContactPicture(email, contact) {
+      if (!this.connected || !this.session || !this.buddies.has(email) || !contact.avatarDescriptor ||
+          (contact.listMask & 4) || !statuses[contact.status] || contact.status === "FLN") return;
+      this.avatarQueue.add(email);
+      if (this.avatarWorker === this.session) return;
+      const session = this.session;
+      this.avatarWorker = session;
+      this.drainPictures(session);
+    },
+    async drainPictures(session) {
+      try {
+        while (session === this.session && this.avatarQueue.size) {
+          const email = this.avatarQueue.values().next().value;
+          this.avatarQueue.delete(email);
+          const contact = this.contacts.get(email);
+          if (!contact?.avatarDescriptor || contact.status === "FLN" || (contact.listMask & 4)) continue;
+          try { await this.downloadAvatar(email, true); } catch {}
+          if (this.avatarQueue.size && session === this.session) {
+            await new Promise(resolve => setTimeout(resolve, 350));
+          }
+        }
+      } finally {
+        if (this.avatarWorker === session) this.avatarWorker = null;
+      }
+    },
+    async downloadAvatar(email, background = false) {
+      const session = this.session;
+      const buddy = this.buddies.get(email);
+      const descriptor = this.contacts.get(email)?.avatarDescriptor;
+      if (!session) throw new Error("Connect to Messenger to download a contact photo.");
+      if (!buddy || !descriptor) throw new Error("This contact did not publish a display picture.");
+      if (MsnpMedia.descriptor(descriptor).type !== 3) throw new Error("Expected a Messenger display picture.");
+      const previous = this.avatarDownloads.get(email);
+      if (previous?.descriptor === descriptor && previous.buddy === buddy) return previous.task;
+      const task = (async () => {
+        const bytes = await session.chats.requestObject(email, descriptor, {background});
+        if (session !== this.session || descriptor !== this.contacts.get(email)?.avatarDescriptor ||
+            buddy !== this.buddies.get(email)) return;
+        buddy.buddyIconFilename = MsnpProfile.raster(bytes).dataURI;
+      })();
+      this.avatarDownloads.set(email, {descriptor, buddy, task});
+      try { await task; }
+      finally {
+        if (this.avatarDownloads.get(email)?.task === task) this.avatarDownloads.delete(email);
+      }
+    },
+    makeBuddy(existing, tag, email) {
+      const buddy = Object.create(buddyPrototype);
+      buddy._init(this, existing, tag, email);
+      this.buddies.set(this.normalize(buddy.userName), buddy);
+      return buddy;
+    },
+    loadBuddy(existing, tag) { return this.makeBuddy(existing, tag); },
+    addBuddy(tag, email) { this.editContact("add", email, tag); },
+    async editContact(action, email, tag) {
+      try {
+        if (!this.connected) throw new Error("Connect to Messenger to change contacts.");
+        if (action === "add") {
+          const session = this.session;
+          await session.addContact(email, email);
+          if (tag && tag.id !== IMServices.tags.defaultTag.id) {
+            await session.changeContactGroup(email, "", tag.name);
+          }
+        } else await this.session.removeContact(email);
+      } catch (err) {
+        this.createConversation(email).writeMessage("", err.message, { system: true, error: true });
+      }
+    },
+    updateContact(update) {
+      const key = this.normalize(update.email);
+      const previous = this.contacts.get(key);
+      const contact = { ...previous, ...update };
+      this.contacts.set(key, contact);
+      let buddy = this.buddies.get(key);
+      const newBuddy = !buddy;
+      if ((contact.listMask & 16) && !this.requests.has(key)) {
+        this.requests.add(key);
+        const session = this.session;
+        const respond = async accept => {
+          if (!session || session !== this.session || !(this.contacts.get(key)?.listMask & 16)) return;
+          try { await session.respondToContactRequest(key, accept); }
+          catch (error) {
+            if (session !== this.session) return;
+            this.requests.delete(key);
+            const current = session.contacts.get(key);
+            if (current?.listMask & 16) this.updateContact(current);
+            this.createConversation(key).writeMessage("", error.message, { system: true, error: true });
+          }
+        };
+        this.addBuddyRequest(key, () => respond(true), () => respond(false));
+      } else if (!(contact.listMask & 16)) {
+        this.requests.delete(key);
+      }
+      if (update.removed || !(contact.listMask & 1)) {
+        if (buddy && Number.isInteger(contact.listMask)) {
+          GenericAccountBuddyPrototype.remove.call(buddy);
+          this.buddies.delete(key);
+        }
+        return;
+      }
+      const group = contact.groups?.includes(buddy?.tag?.name) ? buddy.tag.name : contact.groups?.[0];
+      const tag = group ? IMServices.tags.createTag(group) : IMServices.tags.defaultTag;
+      if (buddy && buddy.tag.id !== tag.id) buddy.tag = tag;
+      if (!buddy) {
+        buddy = this.makeBuddy(null, tag, key);
+        IMServices.contacts.accountBuddyAdded(buddy);
+      }
+      if (update.avatarDescriptor === null && buddy.buddyIconFilename) buddy.buddyIconFilename = "";
+      buddy.serverAlias = contact.name || key;
+      buddy.setStatus(statuses[contact.status] ?? status.STATUS_OFFLINE, contact.text || "");
+      if (newBuddy || previous?.avatarDescriptor !== contact.avatarDescriptor || previous?.status === "FLN") {
+        this.queueContactPicture(key, contact);
+      }
+    },
+    unInit() {
+      if (this.session) this.disconnect();
+      this.reconnectPassword = null;
+      this.pendingPasswordSave = null;
+      this.provider.accounts.delete(this);
+      for (const conv of this.conversations.values()) clearTimeout(conv.typingExpiry);
+      this.conversations.clear();
+      this.contacts.clear();
+      this.buddies.clear();
+    },
+    remove() { this.unInit(); },
+  };
+  return function create(provider, protocol, imAccount) {
+    const account = Object.create(accountPrototype);
+    account._init(protocol, imAccount);
+    Object.assign(account, { provider, session: null, profileWrites: Promise.resolve(), pictureRevision: 0, buddies: new Map(), contacts: new Map(), requests: new Set(), avatarQueue: new Set(), avatarDownloads: new Map(), conversations: new Map() });
+    provider.accounts.add(account);
+    return account;
+  };
+})();

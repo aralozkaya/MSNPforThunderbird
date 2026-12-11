@@ -1,0 +1,13 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    ignore:
+      # Update Ruffle's npm runtime and source gitlink together in update-ruffle.yml.
+      - dependency-name: '@ruffle-rs/ruffle'
