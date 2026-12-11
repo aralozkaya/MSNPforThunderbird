@@ -303,7 +303,7 @@ globalThis.MsnpTransfers = (() => {
       const bridge = this.bridge(board, address || board.peer, address ? 2 : 1);
       let session;
       do { session = random(); } while (!session || [...this.calls.values()].some(c => c.session === session));
-      const call = {bridge, session, id: guid(), branch: guid(), name, size, source, outgoing: true};
+      const call = {bridge, session, id: guid(), branch: guid(), name, size, source, outgoing: true, offerToken: Symbol()};
       if (!this.register(call)) throw new Error("Too many open file invitations.");
       try {
         await bridge.sendControl("INVITE MSNMSGR:" + bridge.remote + " MSNSLP/1.0", call, sessionType,
@@ -523,9 +523,9 @@ globalThis.MsnpTransfers = (() => {
       }
     }
 
-    async cancel(id) {
+    async cancel(id, offerToken) {
       const call = this.calls.get(id);
-      if (!call) return;
+      if (!call || call.offerToken !== offerToken) return;
       const decline = !call.outgoing && call.status === "offered";
       await this.endWithSignal(call, decline ? "declined" : "cancelled",
         () => decline ? call.bridge.reply(call, "603 Decline") : call.bridge.bye(call));

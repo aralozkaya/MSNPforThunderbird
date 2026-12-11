@@ -47,7 +47,7 @@ for (const version of [1, 2]) {
         name:"decline.txt", size:data.length, read:async () => assert.fail("Read before peer accepted"),
       });
       await flush();
-      await receive.cancel(declined);
+      await receive.cancel(declined, token(declined));
       await flush();
       assert.ok(events.some(([name,state])=>name==="fileState" && state.id===declined &&
         state.outgoing && state.status==="declined"));
@@ -78,7 +78,7 @@ for (const version of [1, 2]) {
       }, token(racing));
       await flush();
       assert.equal(typeof release, "function");
-      const cancel = receive.cancel(racing);
+      const cancel = receive.cancel(racing, token(racing));
       release();
       await cancel;
       await flush();
@@ -90,3 +90,18 @@ for (const version of [1, 2]) {
     }
   });
 }
+
+test("a delayed terminal event cannot remove a replacement file offer", () => {
+  globalThis.Ci = {nsIFilePicker:{}};
+  globalThis.MsnpChatControls = {refresh() {}};
+  require("../addon/fileDialogs.js");
+  const conv = {offers:new Map(), writeMessage() {}};
+  const old = {id:"fixture", name:"old.txt", status:"transferring", offerToken:Symbol()};
+  const replacement = {...old, name:"new.txt", status:"offered", offerToken:Symbol()};
+  MsnpFileDialogs.handle(conv, "fileState", old);
+  MsnpFileDialogs.handle(conv, "fileOffer", replacement);
+  MsnpFileDialogs.handle(conv, "fileState", {...old, status:"cancelled"});
+  assert.equal(conv.offers.get("fixture"), replacement);
+  MsnpFileDialogs.handle(conv, "fileState", {...replacement, status:"cancelled"});
+  assert.equal(conv.offers.size, 0);
+});

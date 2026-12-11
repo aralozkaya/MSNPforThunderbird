@@ -70,13 +70,15 @@ globalThis.MsnpFileDialogs = (() => {
   function handle(conv, type, event) {
     conv.offers ??= new Map();
     const id = String(event.id);
+    const current = conv.offers.get(id);
+    if (type !== "fileOffer" && current && current.offerToken !== event.offerToken) return;
     if (type === "fileOffer") {
       conv.offers.set(id, event);
       conv.writeMessage(event.sender, event.sender + " offered " + event.name + " (" + event.size +
         " bytes). Open Received items to accept or decline.", {system: true});
     } else if (["offered", "transferring", "finalizing"].includes(event.status)) {
       conv.offers.set(id, event);
-    } else {
+    } else if (current) {
       conv.offers.delete(id);
       conv.writeMessage("", event.name + ": " + event.status, {system: true});
     }

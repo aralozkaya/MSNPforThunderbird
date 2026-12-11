@@ -77,7 +77,7 @@ globalThis.MsnpSession = (() => {
       this.contacts = new Map();
       this.circles = new MsnpCircles(this);
       this.rosterQueue = Promise.resolve();
-      this.pendingListUpdates = new Map();
+      this.pendingPrivacyUpdates = new Set();
       this.pendingChat = [];
     }
 
@@ -457,7 +457,7 @@ globalThis.MsnpSession = (() => {
         if (!/^[^@\s<>;]+@[^@\s<>;]+$/.test(email) || email === this.username.toLowerCase()) {
           throw new Error("Enter another user's Messenger address.");
         }
-        if (action === "accept" || action === "deny") await this.readRoster();
+        if (["accept", "deny", "block", "unblock"].includes(action)) await this.readRoster();
         const contact = this.contacts.get(identity(email));
         const options = { ...this.rosterOptions, email };
         const role = async (roleName, remove = false) => {
@@ -480,33 +480,19 @@ globalThis.MsnpSession = (() => {
             if (contact?.guid) await MsnpRoster.update({ ...options, guid: contact.guid, enabled: false });
             await wire("RML", 1);
           } else if (action === "block" || action === "unblock") {
-            const replayed = {};
-            for (const verb of ["RML", "ADL"]) {
-              const key = verb + ":" + email;
-              const pending = this.pendingListUpdates.get(key);
-              if (!pending) continue;
-              await wire(verb, pending);
-              this.pendingListUpdates.delete(key);
-              replayed[verb] = pending;
-            }
             const block = action === "block";
             const clear = block ? 2 : 4, add = block ? 4 : 2;
-            if (contact?.listMask & clear) {
-              await role(block ? "Allow" : "Block", true);
-              if (replayed.RML !== clear) {
-                this.pendingListUpdates.set("RML:" + email, clear);
-                await wire("RML", clear);
-                this.pendingListUpdates.delete("RML:" + email);
-              }
-            }
-            if (!(contact?.listMask & add)) {
-              await role(block ? "Block" : "Allow");
-              if (replayed.ADL !== add) {
-                this.pendingListUpdates.set("ADL:" + email, add);
-                await wire("ADL", add);
-                this.pendingListUpdates.delete("ADL:" + email);
-              }
-            }
+            const reconcile = this.pendingPrivacyUpdates.has(email);
+            const removeRole = Boolean(contact?.listMask & clear);
+            const addRole = !(contact?.listMask & add);
+            this.pendingPrivacyUpdates.add(email);
+            if (removeRole) await role(block ? "Allow" : "Block", true);
+            if (addRole) await role(block ? "Block" : "Allow");
+            // A partial attempt may have changed either list. Reconcile to the
+            // current choice using the live SOAP state, without replaying old commands.
+            if (removeRole || reconcile) await wire("RML", clear);
+            if (addRole || reconcile) await wire("ADL", add);
+            this.pendingPrivacyUpdates.delete(email);
           } else if (action !== "deny") {
             throw new Error("Unknown contact operation.");
           }

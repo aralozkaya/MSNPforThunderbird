@@ -167,3 +167,9 @@ The Node suite passed, including relay tests for disk failure and cancellation d
 Addressed four follow-up comments and two architecture findings. Unsaved replacement passwords stay in memory for reconnects to the same sign-in origin. Failed roaming writes still apply the local picture in Messenger presence. Contact membership retries distinguish the current SOAP roster from a replayed notification update. Live tests use TLS. Save authorization is bound to the exact incoming offer, and empty files are declined because the transfer cannot confirm their delivery.
 
 All 17 Node tests and actionlint passed. The new regression coverage checks stale transfer authorization, zero-byte offers, local pictures after failed storage writes, and unsaved password reuse.
+
+## CodeRabbit review, third pass
+
+Preserved both storage and presence errors when a picture sync fails twice. Block and Unblock now reconcile the requested notification state from a fresh SOAP roster when an earlier update was incomplete. File actions and status updates use the offer instance so a late event or stale menu cannot hide or cancel a replacement offer.
+
+All 21 Node tests, the full XPI build, and actionlint passed. Added regressions for Block retry, reversing to Unblock after a partial failure, double picture failures, and late file events.

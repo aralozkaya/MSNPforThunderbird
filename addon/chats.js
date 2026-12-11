@@ -409,11 +409,11 @@
 
     acceptFile(id, sink, offerToken) { return this.transfers.accept(id.toUpperCase(), sink, offerToken); }
 
-    cancelFile(conversation, id) {
+    cancelFile(conversation, id, offerToken) {
       const key = id.toUpperCase();
       const call = this.transfers.calls.get(key);
       if (!call || call.bridge.remote.split(";")[0] !== conversation) throw new Error("No such transfer in this conversation.");
-      return this.transfers.cancel(key);
+      return this.transfers.cancel(key, offerToken);
     }
 
     async sendNudge(conversation) {

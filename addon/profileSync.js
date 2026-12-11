@@ -59,6 +59,14 @@ globalThis.MsnpProfileSync = (() => {
         session.advertisedPictureHash = digest;
       }
     }
+    async function reportStorageFailure(error) {
+      try { await advertise(bytes, localHash); }
+      catch (presenceError) {
+        throw new AggregateError([error, presenceError],
+          error.message + " Messenger presence update also failed: " + presenceError.message);
+      }
+      throw error;
+    }
     if (!options || !account.getBool("syncPicture")) {
       await advertise(bytes, localHash);
       return;
@@ -75,8 +83,7 @@ globalThis.MsnpProfileSync = (() => {
       }
       incoming = avatar?.bytes || null;
     } catch (error) {
-      await advertise(bytes, localHash);
-      throw error;
+      return reportStorageFailure(error);
     }
     const remoteHash = await hash(incoming);
     if (!live()) return;
@@ -107,8 +114,7 @@ globalThis.MsnpProfileSync = (() => {
       try {
         await MsnpProfile.setAvatar({...options, ...profile, bytes, canContinue: live});
       } catch (error) {
-        await advertise(bytes, localHash);
-        throw error;
+        return reportStorageFailure(error);
       }
       if (!live()) return;
       nextRemote = localHash;

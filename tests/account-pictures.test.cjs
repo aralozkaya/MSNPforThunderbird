@@ -10,7 +10,8 @@ const peer = "buddy@example.invalid";
 const owner = "owner@example.invalid";
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-function setup({requestObject, supportStorage = false, conflictAnswer, rejectStorageWrite = false, requestPassword} = {}) {
+function setup({requestObject, supportStorage = false, conflictAnswer, rejectStorageWrite = false,
+                rejectPresence = false, requestPassword} = {}) {
   const flags = {
     STATUS_AVAILABLE: 7, STATUS_UNAVAILABLE: 6, STATUS_AWAY: 5, STATUS_IDLE: 4, STATUS_OFFLINE: 1, STATUS_INVISIBLE: 2,
   };
@@ -81,7 +82,10 @@ function setup({requestObject, supportStorage = false, conflictAnswer, rejectSto
       }
       async connect() {}
       disconnect() {}
-      async setPicture(bytes) { calls.push(["presence", bytes]); }
+      async setPicture(bytes) {
+        calls.push(["presence", bytes]);
+        if (rejectPresence) throw new Error("Presence timed out");
+      }
       async setDisplayName() {}
     },
     Services: {
@@ -251,6 +255,16 @@ test("a rejected storage write still advertises the local picture without record
   await tick();
   await adapter.profileWrites;
   assert.deepEqual(calls.filter(([kind]) => kind === "presence"), [["presence", picture]]);
+  assert.equal(prefs.has("pictureSyncBaseline"), false);
+  adapter.disconnect();
+});
+
+test("the picture sync error identifies both failed storage and presence updates", async () => {
+  const {adapter,calls,prefs} = setup({supportStorage:true, rejectStorageWrite:true, rejectPresence:true});
+  adapter.startSession("fixture");
+  await tick();
+  await adapter.profileWrites;
+  assert.match(calls.find(([kind]) => kind === "warn")[1], /Storage write rejected.*Presence timed out/);
   assert.equal(prefs.has("pictureSyncBaseline"), false);
   adapter.disconnect();
 });

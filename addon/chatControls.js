@@ -208,7 +208,7 @@ globalThis.MsnpChatControls = (() => {
             menuItem(actions, "Accept", "acceptfile", () => MsnpFileDialogs.accept(conv, itemId, isCurrent));
           }
           const label = entry.status === "offered" && !entry.outgoing ? "Decline" : "Cancel";
-          menuItem(actions, label, "cancelfile", () => session().chats.cancelFile(conv.name, itemId));
+          menuItem(actions, label, "cancelfile", () => session().chats.cancelFile(conv.name, itemId, entry.offerToken));
         };
         for (const [offerId, entry] of conv.offers || []) fileActions(entry, offerId);
         for (const [offerId, {type, event: offer}] of conv.mediaOffers || []) {
