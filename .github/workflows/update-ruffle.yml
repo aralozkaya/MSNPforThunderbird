@@ -34,11 +34,17 @@ jobs:
             echo "::error::Expected a stable Ruffle release tag, received $tag"
             exit 1
           fi
+          version=${tag#v}
+          current=$(node -p 'require("./package.json").dependencies["@ruffle-rs/ruffle"]')
+          # A stable release can replace an interim security nightly once it reaches that version.
+          required="${current%%-*}"
+          if [[ "$(printf '%s\n' "$version" "$required" | sort -V | tail -1)" != "$version" ]]; then
+            echo "Keeping Ruffle $current until stable reaches $required"
+            exit 0
+          fi
           ref="refs/tags/$tag"
           source=$(git ls-remote --exit-code https://github.com/ruffle-rs/ruffle.git "$ref" "$ref^{}" |
             awk '$2 ~ /\^\{\}$/ { peeled=$1; next } { direct=$1 } END { print (peeled ? peeled : direct) }')
-          version=${tag#v}
-          current=$(node -p 'require("./package.json").dependencies["@ruffle-rs/ruffle"]')
           if [[ "$current" != "$version" ]]; then
             npm install --package-lock-only --ignore-scripts --no-audit --no-fund --save-exact "@ruffle-rs/ruffle@$version"
           fi

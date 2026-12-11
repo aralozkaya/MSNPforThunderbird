@@ -3,7 +3,7 @@
   "license": "0BSD",
   "private": true,
   "dependencies": {
-    "@ruffle-rs/ruffle": "0.8.0",
+    "@ruffle-rs/ruffle": "0.9.0-nightly.2026.12.11",
     "libarchive.js": "2.0.2"
   }
 }

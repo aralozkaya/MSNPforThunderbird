@@ -149,3 +149,9 @@ The GitHub repository currently disallows Actions from creating pull requests. T
 Updated the README with the install and setup paths and added the BSD Zero Clause license for the project's original code and documentation. All 15 Node tests and actionlint passed before committing. The review branch includes the add-on and release automation because the repository's default branch has an empty tree.
 
 [Draft PR #1](https://github.com/aralozkaya/MSNPforThunderbird/pull/1) built and uploaded both XPI variants as [GitHub Actions artifacts](https://github.com/aralozkaya/MSNPforThunderbird/actions/runs/48848279515). The [hosted OSV check](https://github.com/aralozkaya/MSNPforThunderbird/actions/runs/48848279800) reported the same eight advisories as the local scan in Ruffle's Rust workspace.
+
+## PR dependency and code-scanning checks
+
+Pinned official Ruffle nightly 2026-12-11 because stable 0.8.0 still uses the affected Rust dependencies. The nightly updates `url` to 2.5.9, `serde_json` to 1.0.157, and `cookie` to 0.18.3, resolving five advisories. The other three IDs are unmaintained-crate notices and are listed individually in the OSV configuration. The full npm and Rust lockfile scan now passes locally. The updater waits for a compatible stable release so it cannot downgrade the pinned nightly.
+
+Added a CodeQL workflow because the main branch rules require CodeQL and the repository had no analysis configured.

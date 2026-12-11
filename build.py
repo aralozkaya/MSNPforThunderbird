@@ -56,8 +56,11 @@ def wink_assets():
     lock = json.loads((ROOT / "package-lock.json").read_text(encoding="utf-8"))["packages"]
     for package, folder in (("@ruffle-rs/ruffle", "ruffle"), ("libarchive.js", "cab")):
         version = lock["node_modules/" + package]["version"]
-        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
-            raise ValueError(f"Expected a stable version for {package}")
+        version_pattern = r"[0-9]+\.[0-9]+\.[0-9]+"
+        if package == "@ruffle-rs/ruffle":
+            version_pattern += r"(?:-nightly\.[0-9]{4}\.[0-9]{2}\.[0-9]{2})?"
+        if not re.fullmatch(version_pattern, version):
+            raise ValueError(f"Unexpected version for {package}")
         filename = f"{package.split('/')[-1]}-{version}.tgz"
         url = f"https://registry.npmjs.org/{package}/-/{filename}"
         integrity = lock["node_modules/" + package]["integrity"]
