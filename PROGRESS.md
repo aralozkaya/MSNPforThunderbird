@@ -142,8 +142,10 @@ Added published-release packaging, daily Ruffle updates through a reviewable PR,
 
 All workflows passed actionlint. Local release packaging normalized `V00.06.02-rc.1` to `0.6.2.301` in both XPIs. Archive inspection verified both variants and generated the release checksums. The full XPI (11,739,806 bytes) and lightweight XPI (183,734 bytes) passed native tests in monthly 162.0 and ESR 153.9.0. All 15 Node tests passed. The local OSV scan reported eight advisories in Ruffle’s upstream Rust workspace and none in the npm lockfile. The Rust scan covers packages outside the shipped web build, and this run did not establish which findings affect the WASM bundle.
 
-The GitHub repository currently disallows Actions from creating pull requests. The README records the setting to enable before the scheduled Ruffle updater can publish PRs. GitHub-hosted runs remain unverified until these files reach the default branch. Next, run the manual release workflow there before publishing a release.
+The GitHub repository currently disallows Actions from creating pull requests. The README records the setting to enable before the scheduled Ruffle updater can publish PRs. Release asset upload remains unverified.
 
 ## Initial project pull request
 
 Updated the README with the install and setup paths and added the BSD Zero Clause license for the project's original code and documentation. All 15 Node tests and actionlint passed before committing. The review branch includes the add-on and release automation because the repository's default branch has an empty tree.
+
+[Draft PR #1](https://github.com/aralozkaya/MSNPforThunderbird/pull/1) built and uploaded both XPI variants as [GitHub Actions artifacts](https://github.com/aralozkaya/MSNPforThunderbird/actions/runs/48848279515). The [hosted OSV check](https://github.com/aralozkaya/MSNPforThunderbird/actions/runs/48848279800) reported the same eight advisories as the local scan in Ruffle's Rust workspace.
