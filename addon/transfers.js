@@ -99,6 +99,7 @@ globalThis.MsnpTransfers = (() => {
         return;
       }
       if (packet.session) {
+        if (await this.manager.objectData(this, packet)) return;
         const call = [...this.manager.calls.values()].find(call => call.bridge === this && call.session === packet.session);
         if (!call || call.outgoing || call.status !== "transferring" ||
             (v2 ? (packet.flags & ~1) !== 6 : !(packet.flags & 0x10))) return;
@@ -162,6 +163,9 @@ globalThis.MsnpTransfers = (() => {
       this.closed = true;
       this.fragments.clear();
       this.manager.bridges.delete(this);
+      for (const call of this.manager.objects.values()) {
+        if (call.bridge === this) this.manager.endObject(call, new Error("Messenger object connection closed."));
+      }
       for (const call of this.manager.calls.values()) {
         if (call.bridge === this) this.manager.end(call, "failed").catch(() => {});
       }
@@ -173,6 +177,8 @@ globalThis.MsnpTransfers = (() => {
       this.chats = chats;
       this.bridges = new Set();
       this.calls = new Map();
+      this.objects = new Map();
+      this.store = globalThis.MsnpMedia ? new MsnpMedia.ObjectStore(chats.username) : null;
     }
 
     active(call) { return this.calls.get(call.id) === call; }
@@ -268,6 +274,7 @@ globalThis.MsnpTransfers = (() => {
       const recipient = /^<msnmsgr:([^>]+)>$/i.exec(slp.headers.get("to") || "")?.[1]?.toLowerCase();
       const sender = /^<msnmsgr:([^>]+)>$/i.exec(slp.headers.get("from") || "")?.[1]?.toLowerCase();
       if (recipient !== bridge.local || sender !== bridge.remote) return;
+      if (await this.objectControl(bridge, slp)) return;
       const call = this.calls.get(id);
       if (call && call.bridge !== bridge) return;
       if (first.startsWith("INVITE ") && type === sessionType) {
@@ -325,6 +332,130 @@ globalThis.MsnpTransfers = (() => {
         this.progress(call);
         await bridge.sendPacket(bytes);
         if (!this.active(call)) return;
+      }
+    }
+
+    objectSession(bridge, peer) {
+      let session;
+      do { session = random(); } while (!session || [...this.calls.values(), ...this.objects.values()].some(c => c.session === session));
+      return {bridge, session, peer, id: guid(), branch: guid()};
+    }
+
+    trackObject(call) {
+      this.objects.set(call.id, call);
+      call.timer = setTimeout(() => this.endObject(call, new Error("Messenger object transfer timed out.")), 60000);
+    }
+
+    endObject(call, error, bytes) {
+      if (!this.objects.delete(call.id)) return;
+      clearTimeout(call.timer);
+      if (error) call.reject?.(error);
+      else call.resolve?.(bytes);
+    }
+
+    requestObject(board, meta) {
+      if (meta.creator !== board.peer) return Promise.reject(new Error("Messenger object creator does not match its sender."));
+      const pending = [...this.objects.values()].find(c => c.peer === board.peer && c.resolve && c.meta.sha === meta.sha && c.meta.type === meta.type);
+      if (pending) return pending.promise;
+      if (this.objects.size >= 8) return Promise.reject(new Error("Too many active Messenger objects."));
+      const remote = board.devices.get(board.peer);
+      const bridge = this.bridge(board, remote || board.peer, remote ? 2 : 1);
+      const call = this.objectSession(bridge, board.peer);
+      call.meta = meta;
+      call.received = 0;
+      call.promise = new Promise((resolve, reject) => Object.assign(call, {resolve, reject}));
+      this.trackObject(call);
+      const context = MsnpMedia.base64(new TextEncoder().encode(meta.xml + "\0"));
+      const body = `EUF-GUID: {${MsnpMedia.objectGUID}}\r\nSessionID: ${call.session}\r\nAppID: ${meta.app}\r\nRequestFlags: 18\r\nContext: ${context}`;
+      bridge.sendControl("INVITE MSNMSGR:" + bridge.remote + " MSNSLP/1.0", call, sessionType, body).catch(e => this.endObject(call, e));
+      return call.promise;
+    }
+
+    async objectData(bridge, packet) {
+      const call = [...this.objects.values()].find(c => c.bridge === bridge && c.session === packet.session);
+      if (!call) return false;
+      if (!call.resolve) return true;
+      const v2 = bridge.version === 2;
+      const object = v2 ? (packet.flags & ~1) === 4 : (packet.flags & 0x20) === 0x20 && !(packet.flags & 0x10);
+      if (!object) {
+        if (v2 ? packet.op & 2 : packet.body.length === 4) await bridge.ack(packet);
+        return true;
+      }
+      const offset = v2 ? call.meta.size - packet.body.length - packet.remaining : packet.offset;
+      const total = v2 ? call.meta.size : packet.total;
+      const packetKey = v2 ? packet.number : packet.id;
+      if (offset !== call.received || total !== call.meta.size || offset + packet.body.length > total ||
+          (call.packetKey !== undefined && call.packetKey !== packetKey)) {
+        this.endObject(call, new Error("Invalid Messenger object data."));
+        await bridge.bye(call);
+        return true;
+      }
+      if (!call.buffer) call.buffer = new Uint8Array(total);
+      call.packetKey = packetKey;
+      call.buffer.set(packet.body, offset);
+      call.received += packet.body.length;
+      if (v2 ? packet.op & 2 : call.received === total) await bridge.ack(packet);
+      if (call.received === total) {
+        try {
+          if (await MsnpMedia.hash(call.buffer) !== call.meta.sha) throw new Error("Messenger object checksum failed.");
+          MsnpMedia.inspect(call.meta.type, call.buffer);
+          this.endObject(call, null, call.buffer);
+        } catch (error) {
+          this.endObject(call, error);
+        }
+        await bridge.bye(call);
+      }
+      return true;
+    }
+
+    async objectControl(bridge, slp) {
+      if (!this.store) return false;
+      const {first, id, type, body, session} = slp;
+      const request = first.startsWith("INVITE ") && type === sessionType &&
+        P.unbrace(body.get("euf-guid")).toUpperCase() === MsnpMedia.objectGUID;
+      const call = this.objects.get(id);
+      if (call?.bridge !== bridge && call) return true;
+      if (request) {
+        if (call) return true;
+        const peer = bridge.remote.split(";")[0];
+        let meta, bytes;
+        try {
+          const raw = Uint8Array.from(atob(body.get("context")), c => c.charCodeAt(0));
+          meta = MsnpMedia.descriptor(new TextDecoder().decode(raw).replace(/\0+$/, ""));
+          bytes = this.store.lookup(meta, peer);
+        } catch {}
+        const app = Number(body.get("appid"));
+        if (!bytes || (app !== meta.app && !(meta.type === 8 && [1,12].includes(app))) || this.objects.size >= 8 ||
+            !Number.isInteger(session) || session < 1 || session > 0xffffffff ||
+            [...this.objects.values(), ...this.calls.values()].some(c => c.bridge === bridge && c.session === session)) {
+          await bridge.reply(slp, "603 Decline");
+          return true;
+        }
+        const upload = {id, session, bridge, branch:slp.branch, peer, meta};
+        this.trackObject(upload);
+        await bridge.reply(slp, "200 OK");
+        this.sendObject(upload, bytes, app).catch(error => this.endObject(upload, error));
+      } else if (call) {
+        if (type === "transreq" && first.startsWith("INVITE ")) {
+          const nonce = body.has("hashed-nonce") ? "Hashed-Nonce" : "Nonce";
+          await bridge.reply(slp, "200 OK", "transresp", "Bridge: TCPv1\r\nListening: false\r\n" + nonce + ": {00000000-0000-0000-0000-000000000000}");
+        } else if (first.startsWith("BYE ") || /^MSNSLP\/1\.0 [3-6]/.test(first)) {
+          this.endObject(call, new Error("The peer ended the Messenger object transfer."));
+        }
+      } else return false;
+      return true;
+    }
+
+    async sendObject(call, bytes, app) {
+      const bridge = call.bridge, session = call.session, v2 = bridge.version === 2;
+      const preparation = new Uint8Array(4);
+      await bridge.sendPacket(v2 ? bridge.packet2({session, flags:1, body:preparation}) :
+        P.pack1({session, id:random(), ack:random(), total:4, body:preparation}));
+      const id = random(), ack = random(), number = ++bridge.number & 0xffff;
+      for (let offset = 0; offset < bytes.length && this.objects.has(call.id); offset += CHUNK) {
+        const body = bytes.subarray(offset, offset + CHUNK), remaining = bytes.length - offset - body.length;
+        await bridge.sendPacket(v2 ? bridge.packet2({session, flags:offset ? 4 : 5, number, remaining, body}) :
+          P.pack1({session, id, ack, total:bytes.length, offset, flags:0x20, body, app}));
       }
     }
 

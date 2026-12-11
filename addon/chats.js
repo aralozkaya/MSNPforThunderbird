@@ -42,15 +42,15 @@
     return {headers, body: bytes.subarray(i + 4)};
   }
 
-  function textFrames(text, uuid) {
+  function textFrames(text, uuid, mimeHeaders = TEXT_HEADERS) {
     const body = encode(text);
-    const header = encode(TEXT_HEADERS + "\r\n");
+    const header = encode(mimeHeaders + "\r\n");
     if (body.length + header.length <= MAX_FRAME) return [joinBytes([header, body])];
     const total = Math.ceil(body.length / CHUNK_SIZE);
     if (total > MAX_CHUNKS) throw new Error("Message exceeds the switchboard size limit.");
     const messageId = "Message-ID: {" + uuid().toUpperCase().replace(/[{}]/g, "") + "}\r\n";
     return Array.from({length: total}, (_, index) => {
-      const headers = index === 0 ? TEXT_HEADERS + messageId + "Chunks: " + total : messageId + "Chunk: " + index;
+      const headers = index === 0 ? mimeHeaders + messageId + "Chunks: " + total : messageId + "Chunk: " + index;
       return joinBytes([encode(headers + "\r\n\r\n"), body.subarray(index * CHUNK_SIZE, (index + 1) * CHUNK_SIZE)]);
     });
   }
@@ -61,6 +61,7 @@
       this.key = peer;
       this.peer = peer;
       this.members = new Set();
+      this.devices = new Map();
       this.chunks = new Map();
       this.socket = null;
       this.closed = false;
@@ -118,6 +119,8 @@
       if (!raw) return;
       const [name, device] = raw.toLowerCase().split(";");
       if (name === this.owner.username || !name.includes("@")) return;
+      if (joining && device && globalThis.MsnpP2P?.GUID.test(MsnpP2P.unbrace(device))) this.devices.set(name, raw.toLowerCase());
+      if (!joining && (!device || this.devices.get(name) === raw.toLowerCase())) this.devices.delete(name);
       if (!joining && device) return; // MSNP18 follows the last device's BYE with a user-level BYE.
       if (joining === this.members.has(name)) return;
       if (joining) this.members.add(name);
@@ -170,8 +173,16 @@
       if (!sender.includes("@")) return;
       if (sender === this.owner.username && device?.replace(/[{}]/g, "") === this.owner.endpointId.toLowerCase().replace(/[{}]/g, "")) return;
       this.member(raw, true);
+      const mime = parseMime(payload);
+      if (mime?.headers.get("content-type")?.split(";")[0].trim().toLowerCase() === "application/x-msnmsgrp2p") {
+        this.owner.transfers?.receive(this, sender, mime.headers, mime.body);
+        return;
+      }
       const message = this.assemble(raw, payload);
-      if (this.key && message) this.owner.deliver(this.key, sender, message, false);
+      if (this.key && message) {
+        this.backgroundOnly = false;
+        this.owner.deliver(this.key, sender, message, false);
+      }
     }
 
     close() {
@@ -179,13 +190,20 @@
       this.closed = true;
       this.peerWaiter?.(new Error("The switchboard has closed."));
       this.chunks.clear();
+      this.owner.transfers?.boardClosed(this);
       this.owner.boards.delete(this);
       this.socket?.close();
     }
 
-    async send(payload) {
+    sendP2P(remote, bytes) {
+      return this.send(joinBytes([encode("MIME-Version: 1.0\r\nContent-Type: application/x-msnmsgrp2p\r\n" +
+        "P2P-Dest: " + remote + "\r\nP2P-Src: " + this.owner.username +
+        (remote.includes(";") ? ";{" + this.owner.endpointId.replace(/[{}]/g, "") + "}" : "") + "\r\n\r\n"), bytes]), "D");
+    }
+
+    async send(payload, acknowledgement = "A") {
       if (this.closed) throw new Error("The switchboard has closed.");
-      const reply = await this.socket.request("MSG", ["A"], payload, {expected: ["ACK", "NAK"]});
+      const reply = await this.socket.request("MSG", [acknowledgement], payload, {expected: ["ACK", "NAK"]});
       if (reply.command !== "ACK") throw new Error("The switchboard rejected the message.");
     }
   }
@@ -206,6 +224,7 @@
       this.boards = new Set();
       this.outbox = new Map();
       this.closed = false;
+      this.transfers = globalThis.MsnpTransfers ? new MsnpTransfers(this) : null;
       if (fetchOffline && rsiUrl && rsiTicket) this.offline = new globalThis.MsnpOffline({url: rsiUrl, ticket: rsiTicket, signal, emit, receiptStore});
     }
 
@@ -213,8 +232,9 @@
       return [...this.boards].find(board => board.key === key && !board.closed);
     }
 
-    async open(key, incoming = null) {
+    async open(key, incoming = null, background = false) {
       const board = new Switchboard(this, key);
+      board.backgroundOnly = background;
       this.boards.add(board);
       board.ready = this.connectBoard(board, incoming);
       return board.ready;
@@ -232,13 +252,16 @@
       }
     }
 
-    async boardFor(key) {
+    async boardFor(key, background = false) {
       if (this.closed) throw new Error("The Messenger account is disconnected.");
       const existing = this.find(key);
-      if (existing) return existing.ready;
+      if (existing) {
+        if (!background) existing.backgroundOnly = false;
+        return existing.ready;
+      }
       if (key.startsWith("sb:")) throw new Error("The group conversation has ended.");
       email(key);
-      return this.open(key);
+      return this.open(key, null, background);
     }
 
     receive(frame) {
@@ -272,13 +295,79 @@
         let text;
         const charset = /charset\s*=\s*["']?([^\s;"']+)/i.exec(mime.headers.get("content-type"))?.[1] || "utf-8";
         try { text = new TextDecoder(charset).decode(mime.body); } catch { text = decode(mime.body); }
-        this.emit("message", {...data, text, offline});
+        const format = mime.headers.get("x-mms-im-format");
+        this.emit("message", {...data, text, offline, ...(format ? {format} : {})});
       } else if (type === "text/x-msmsgscontrol") {
         this.emit("typing", data);
-      } else if (type === "text/x-msnmsgr-datacast" && /^ID:\s*1\s*$/im.test(decode(mime.body))) {
-        this.emit("nudge", data);
+      } else if (["text/x-mms-emoticon", "text/x-mms-animemoticon"].includes(type)) {
+        const fields = decode(mime.body).split("\t");
+        for (let i = 0; i + 1 < fields.length && i < 20; i += 2) {
+          if (fields[i] && fields[i].length <= 32 && !/[\x00-\x1f]/.test(fields[i])) {
+            this.offerMedia("emoticon", 2, fields[i + 1], {...data, shortcut: fields[i]});
+          }
+        }
+      } else if (type === "text/x-msnmsgr-datacast") {
+        const body = decode(mime.body);
+        const id = /^ID:[ \t]*(\d+)[ \t]*\r?$/im.exec(body)?.[1];
+        if (id === "1") this.emit("nudge", data);
+        if (id === "2" || id === "3") {
+          const xml = /^Data:[ \t]*(.+?)\r?$/im.exec(body)?.[1];
+          this.offerMedia(id === "2" ? "wink" : "voiceClip", id === "2" ? 8 : 11, xml, data);
+        }
       }
     }
+
+    offerMedia(event, type, xml, data) {
+      let meta;
+      try { meta = MsnpMedia.descriptor(xml); } catch { return; }
+      if (meta.type === type && meta.creator === data.sender.toLowerCase()) {
+        this.emit(event, {...data, descriptor:meta.xml});
+      }
+    }
+
+    async requestObject(peer, xml, {background = false} = {}) {
+      const meta = MsnpMedia.descriptor(xml);
+      if (meta.creator !== email(peer)) throw new Error("Messenger object creator does not match this contact.");
+      if (background && meta.type !== 3) throw new Error("Expected a Messenger display picture.");
+      const board = await this.boardFor(meta.creator, background);
+      try {
+        return await this.transfers.requestObject(board, meta);
+      } finally {
+        if (background && board.backgroundOnly) board.close();
+      }
+    }
+
+    publishObject(type, bytes, options) {
+      return this.transfers.store.publish(type, bytes, options);
+    }
+
+    async sendMedia(peer, type, bytes, shortcut, metadata) {
+      const board = await this.boardFor(email(peer));
+      if (board.key.startsWith("sb:")) throw new Error("Choose a direct conversation to send this item.");
+      const xml = await this.publishObject(type, bytes, metadata);
+      const meta = MsnpMedia.descriptor(xml);
+      this.transfers.store.authorize(meta, board.peer);
+      const mime = type === 2 ? (bytes[0] === 0x47 ? "text/x-mms-animemoticon" : "text/x-mms-emoticon") : "text/x-msnmsgr-datacast";
+      const content = type === 2 ? shortcut + "\t" + xml : `ID: ${type === 8 ? 2 : 3}\r\nData: ${xml}\r\n\r\n`;
+      for (const frame of textFrames(content, this.uuid, "MIME-Version: 1.0\r\nContent-Type: " + mime + "\r\n")) {
+        await board.send(frame);
+      }
+      if (type === 2) await this.sendText(peer, shortcut);
+    }
+
+    sendEmoticon(peer, shortcut, bytes) {
+      if (!shortcut || shortcut.length > 32 || /[\x00-\x1f]/.test(shortcut)) throw new Error("Invalid emoticon shortcut.");
+      return this.sendMedia(peer, 2, bytes, shortcut);
+    }
+
+    sendWink(peer, bytes, entry) {
+      if (!entry) return this.sendMedia(peer, 8, bytes);
+      const friendly = new Uint8Array((entry.name.length + 1) * 2);
+      const view = new DataView(friendly.buffer);
+      for (let i = 0; i < entry.name.length; i++) view.setUint16(i * 2, entry.name.charCodeAt(i), true);
+      return this.sendMedia(peer, 8, bytes, null, {friendly: MsnpMedia.base64(friendly), stamp: entry.stamp});
+    }
+    sendVoiceClip(peer, bytes) { return this.sendMedia(peer, 11, bytes); }
 
     async sendText(conversation, text, {offline = false} = {}) {
       const key = conversation.toLowerCase();
@@ -310,6 +399,20 @@
       await this.sendNS("UUM", [key, "1", "1"], payload, () => {
         this.emit("chatError", {conversation: key, message: "The server rejected the offline message."});
       });
+    }
+
+    async offerFile(conversation, source) {
+      const board = await this.boardFor(conversation.toLowerCase());
+      return this.transfers.offer(board, source);
+    }
+
+    acceptFile(id, sink) { return this.transfers.accept(id.toUpperCase(), sink); }
+
+    cancelFile(conversation, id) {
+      const key = id.toUpperCase();
+      const call = this.transfers.calls.get(key);
+      if (!call || call.bridge.remote.split(";")[0] !== conversation) throw new Error("No such transfer in this conversation.");
+      return this.transfers.cancel(key);
     }
 
     async sendNudge(conversation) {

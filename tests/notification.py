@@ -24,24 +24,47 @@ const [sources, port, done] = arguments;
   }};
   const circle = "00000000-0000-0000-0009-123456789012@example.invalid";
   client.MsnpRoster = {fetchSnapshot: async () => ({
-    contacts: [{email:"peer@example.invalid",listMask:3,networkId:1}],
+    contacts: [{email:"peer@example.invalid",listMask:3,networkId:1},
+      {email:"blocked@example.invalid",listMask:5,networkId:1}],
     circles: [{email:circle,networkId:9,state:"Accepted",name:"Test circle"}],
     circleTicket:"test circle",ownerName:"Test",
   })};
   client.MsnpChats = class {close() {} receive() {}};
-  let status, text, session, groupText;
+  let peer, blocked, session, groupText;
+  let ended;
+  const signout = new Promise(resolve => { ended = resolve; });
   try {
     session = new client.MsnpSession({
       username:"local@example.invalid", password:"synthetic", deviceId:"{12345678-1234-5678-1234-567812345678}",
       endpoints:{host:"127.0.0.1",port}, initialText:"Café",displayName:"Example alias",
-      onContact: contact => {if (contact.networkId === 1) {status = contact.status; text = contact.text;}},
+      onContact: contact => {
+        if (contact.email === "peer@example.invalid") peer = contact;
+        if (contact.email === "blocked@example.invalid") blocked = contact;
+      },
       onChat: (kind, data) => {if (kind === "message") groupText = data.text;},
+      onError: err => ended(err.code),
     });
     await session.connect();
-    if (status !== "AWY" || text !== "héllo") throw new Error("Inbound UTF-8 presence failed: "+status+" "+text);
+    if (peer.status !== "AWY" || peer.text !== "héllo" || peer.name !== "12345" ||
+        peer.extendedCapabilities !== 32 || peer.avatarDescriptor !== '<msnobj Type="3"/>') {
+      throw new Error("Inbound UTF-8 presence or avatar metadata failed.");
+    }
+    if (blocked.status !== "FLN") throw new Error("Blocked contact marked online.");
     if (groupText !== "Test 📨") throw new Error("Missing Circle message.");
     session.circles.sendText(circle, "Reply 📨");
+    const remote = "12345678-1234-5678-1234-567800000002";
+    if (session.devices.get(remote) !== "Laptop") throw new Error("Remote endpoint missing.");
+    for (const id of [session.device, "not-a-device", "12345678-1234-5678-1234-567800000001"]) {
+      let rejected = false;
+      try { await session.signOutDevice(id); } catch { rejected = true; }
+      if (!rejected) throw new Error("Invalid device sign-out accepted.");
+    }
+    const pending = session.signOutDevice(remote);
+    if (pending !== session.signOutDevice(remote)) throw new Error("Duplicate sign-out issued.");
+    await pending;
+    if (session.devices.has(remote)) throw new Error("Sign-out was reported before the endpoint left.");
     await session.setPresence("BSY", "☕");
+    if (await signout !== "remote-signout") throw new Error("Remote sign-out did not disconnect.");
     return true;
   } finally { session?.disconnect(); }
 })().then(result => done({result}), error => done({error:String(error), stack:error.stack}));
@@ -56,7 +79,7 @@ class Peer(socketserver.StreamRequestHandler):
             while line := self.rfile.readline():
                 command, *args = line.rstrip(b"\r\n").decode().split(" ")
                 tx = args[0] if args else ""
-                body = self.rfile.read(int(args[-1])) if command in {"UUX", "QRY", "ADL", "SDG"} else b""
+                body = self.rfile.read(int(args[-1])) if command in {"UUX", "QRY", "ADL", "SDG", "UUN"} else b""
                 if command == "VER":
                     assert args[1:] == ["MSNP18", "CVR0"]
                     reply = f"VER {tx} MSNP18"
@@ -99,17 +122,33 @@ class Peer(socketserver.StreamRequestHandler):
                         wanted = "☕" if self.server.online else "Café"
                         assert wanted in body.decode()
                     reply = f"UUX {tx} 0"
+                elif command == "UUN":
+                    assert body == b"goawyplzthxbye"
+                    assert args[1:3] == ["local@example.invalid;{12345678-1234-5678-1234-567800000002}", "4"]
+                    reply = f"UUN {tx} OK\r\nUBX 1:local@example.invalid 0"
                 elif command == "CHG":
                     assert verified_challenge
                     if not self.server.online:
                         data = "<Data><PSM>héllo</PSM></Data>".encode()
-                        self.wfile.write(b"NLN AWY 1:peer@example.invalid Peer 0:0 0\r\n")
+                        self.wfile.write(b"ILN 0 AWY 1:peer@example.invalid 12345 2684354560:32 %3Cmsnobj%20Type%3D%223%22%2F%3E\r\n")
+                        self.wfile.write(b"NLN NLN 1:blocked@example.invalid Blocked 0:0 0\r\n")
+                        self.wfile.write(b"FLN 1:peer@example.invalid;via=9:other@example.invalid\r\n")
                         self.wfile.write(f"UBX 1:peer@example.invalid {len(data)}\r\n".encode() + data[:10])
                         self.wfile.write(data[10:])
+                        self_id = "12345678-1234-5678-1234-567812345678"
+                        laptop_id = "12345678-1234-5678-1234-567800000002"
+                        data = f'<Data><PrivateEndpointData id="{{{laptop_id}}}"><EpName>Laptop</EpName></PrivateEndpointData></Data>'.encode()
+                        self.wfile.write(f"UBX 1:local@example.invalid {len(data)}\r\n".encode() + data)
+                        for sender, id, action in [("peer", laptop_id, "4"), ("local", self_id, "8"), ("local", laptop_id, "1")]:
+                            self.wfile.write(f"UBN {sender}@example.invalid;{{{id}}} {action} 14\r\ngoawyplzthxbye".encode())
                         self.server.online = True
                     else:
                         assert args[1] == "BSY"
                     reply = f"CHG {tx} {args[1]} 0:0 0"
+                    if args[1] == "BSY":
+                        reply += "\r\nUBN local@example.invalid;{12345678-1234-5678-1234-567800000003} 4 14\r\ngoawyplzthxbye"
+                        self.wfile.write(reply.encode())
+                        continue
                 elif command == "OUT":
                     return
                 else:

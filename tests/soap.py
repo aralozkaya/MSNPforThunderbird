@@ -13,7 +13,7 @@ const scope = Cu.Sandbox(Services.scriptSecurityManager.getSystemPrincipal(), {
   wantXrays: false, wantGlobalProperties: ["fetch", "crypto", "DOMParser", "TextEncoder",
     "TextDecoder", "URL", "atob", "btoa", "AbortController"]
 });
-Object.assign(scope, ChromeUtils.importESModule("resource://gre/modules/Timer.sys.mjs"));
+Object.assign(scope, { Cc, Ci }, ChromeUtils.importESModule("resource://gre/modules/Timer.sys.mjs"));
 for (const source of scripts) {
   Cu.evalInSandbox(source, scope);
 }

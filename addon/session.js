@@ -57,14 +57,21 @@ globalThis.MsnpSession = (() => {
     return (raw || "").split(";")[0].replace(/^\d+:/, "").toLowerCase();
   }
 
+  function deviceId(raw) {
+    const id = String(raw || "").trim().replace(/^\{([^{}]+)\}$/, "$1").toLowerCase();
+    return /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/.test(id) ? id : "";
+  }
+
   return class MsnpSession {
     constructor(options) {
       this.options = options;
       this.username = options.username.trim();
       this.device = options.deviceId.replace(/^\{|\}$/g, "").toLowerCase();
       this.devices = new Map([[this.device, "Thunderbird"]]);
+      this.deviceLogouts = new Map();
       this.status = options.initialStatus || "NLN";
       this.text = options.initialText || "";
+      this.presenceQueue = Promise.resolve();
       this.abort = new AbortController();
       this.signal = this.abort.signal;
       this.contacts = new Map();
@@ -113,13 +120,15 @@ globalThis.MsnpSession = (() => {
           username: this.username, password, signal: this.signal });
         const reply = await this.ns.request("USR", ["SSO", "S", tokens.ticket, tokens.proof, this.device]);
         if (reply.args[1] !== "OK") throw new Error("Messenger sign-in was rejected.");
+        if (endpoints.storageUrl && tokens.tokens?.["storage.live.com"]) {
+          this.profileOptions = {url: endpoints.storageUrl, ticket: tokens.tokens["storage.live.com"], signal: this.signal};
+        }
         this.rosterOptions = { url: endpoints.rosterUrl, username: this.username,
           ticket: tokens.contactsTicket, signal: this.signal };
         this.chats = new MsnpChats({ username: this.username, endpointId: this.device,
           signal: this.signal, tls: endpoints.tls, emit: this.options.onChat, fetchOffline: this.options.fetchOffline !== false,
           receiptStore: this.options.receiptStore,
           requestNS: (...args) => this.ns.request(...args), sendNS: (...args) => this.ns.dispatch(...args),
-          receiptStore: this.options.receiptStore,
           rsiUrl: this.options.fetchOffline === false ? null : endpoints.rsiUrl,
           rsiTicket: tokens.offlineTicket || tokens.tokens?.["messenger.msn.com"] });
         for (const frame of this.pendingChat.splice(0)) this.chats.receive(frame);
@@ -131,13 +140,18 @@ globalThis.MsnpSession = (() => {
         }
         await this.ns.request("UUX", [], "<EndpointData><Capabilities>0:0</Capabilities></EndpointData>");
         await this.ns.request("UUX", [], "<Data><MachineGuid>" + xml(this.device) + "</MachineGuid></Data>");
-        await this.ns.request("UUX", [], "<PrivateEndpointData><EpName>Thunderbird</EpName><Idle>false</Idle><ClientType>1</ClientType><State>" +
-          xml(this.status) + "</State></PrivateEndpointData>");
-        await this.publishPresence(this.status, this.text || null);
+        let publishedStatus = this.status, publishedText = this.text;
+        await this.publishPresence(publishedStatus, publishedText || null);
         await this.circles.subscribe();
         const displayName = this.options.displayName;
         if (displayName && displayName !== this.username && displayName !== this.ownerName) {
           await this.setDisplayName(displayName);
+        }
+        while (publishedStatus !== this.status || publishedText !== this.text) {
+          const sendText = publishedText !== this.text;
+          publishedStatus = this.status;
+          publishedText = this.text;
+          await this.publishPresence(publishedStatus, sendText ? publishedText : null);
         }
         this.connected = true;
         this.schedulePing(60);
@@ -182,6 +196,10 @@ globalThis.MsnpSession = (() => {
     updateContact(email, patch) {
       if (!email || email === this.username.toLowerCase()) return;
       const contact = { status: "FLN", text: "", ...this.contacts.get(email), ...patch, email };
+      if (contact.listMask & 4) {
+        contact.status = "FLN";
+        contact.text = "";
+      }
       this.contacts.set(email, contact);
       this.options.onContact?.(contact);
     }
@@ -193,25 +211,91 @@ globalThis.MsnpSession = (() => {
 
     async publishPresence(status, text) {
       if (!statuses.has(status)) throw new Error("Unknown Messenger status.");
+      await this.ns.request("UUX", [], "<PrivateEndpointData><EpName>Thunderbird</EpName><Idle>" +
+        (status === "IDL") + "</Idle><ClientType>1</ClientType><State>" + status + "</State></PrivateEndpointData>");
       if (text !== null) {
         await this.ns.request("UUX", [], "<Data><PSM>" + xml(text) + "</PSM><MachineGuid>" +
           xml(this.device) + "</MachineGuid></Data>");
       }
-      await this.ns.request("CHG", [status, "2684354560:0", "0"]);
+      await this.ns.request("CHG", [status, "2684354560:0", this.picture || "0"]);
     }
 
-    async setDisplayName(name) {
+    async setPicture(bytes) {
+      const picture = bytes ? encodeURIComponent(await this.chats.publishObject(3, bytes)) : "0";
+      if (this.signal.aborted) return;
+      this.picture = picture;
+      const published = this.presenceQueue.then(() => {
+        if (this.connected) return this.publishPresence(this.status, null);
+      });
+      this.presenceQueue = published.catch(() => {});
+      await published;
+    }
+
+    setDisplayName(name) {
       const value = String(name).trim();
-      if (!value || value === this.ownerName) return;
-      await this.ns.request("PRP", ["MFN", encodeURIComponent(value)]);
-      this.ownerName = value;
+      const update = (this.displayNameQueue || Promise.resolve()).then(async () => {
+        if (!value || value === this.ownerName || this.signal.aborted) return;
+        await this.ns.request("PRP", ["MFN", encodeURIComponent(value)]);
+        this.ownerName = value;
+      });
+      this.displayNameQueue = update.catch(() => {});
+      return update;
     }
 
     async setPresence(status, text = "") {
       const changedText = text !== this.text;
+      if (status === this.status && !changedText) return;
       this.status = status;
       this.text = text;
-      if (this.connected) await this.publishPresence(status, changedText ? text : null);
+      if (this.connected) {
+        const published = this.presenceQueue.then(() => this.publishPresence(status, changedText ? text : null));
+        this.presenceQueue = published.catch(() => {});
+        await published;
+      }
+    }
+
+    signOutDevice(rawId) {
+      const id = deviceId(rawId);
+      if (!this.connected || !id || !this.devices.has(id) || id === this.device) {
+        return Promise.reject(new Error("Select another signed-in Messenger device."));
+      }
+      const pending = this.deviceLogouts.get(id);
+      if (pending) return pending.promise;
+      const logout = { acknowledged: false };
+      logout.promise = new Promise((resolve, reject) => {
+        logout.finish = error => {
+          if (this.deviceLogouts.get(id) !== logout) return;
+          clearTimeout(logout.timer);
+          this.deviceLogouts.delete(id);
+          if (error) reject(error); else resolve();
+        };
+      });
+      this.deviceLogouts.set(id, logout);
+      this.ns.request("UUN", [this.username + ";{" + id + "}", "4"], "goawyplzthxbye").then(reply => {
+        if (this.deviceLogouts.get(id) !== logout) return;
+        if (reply.args[1] !== "OK") {
+          logout.finish(new Error("The server rejected the device sign-out."));
+        } else if (!this.devices.has(id)) {
+          logout.finish();
+        } else {
+          logout.acknowledged = true;
+          logout.timer = setTimeout(() => logout.finish(new Error("The device did not confirm sign-out.")), 10000);
+        }
+      }, logout.finish);
+      return logout.promise;
+    }
+
+    updateDevices(doc) {
+      const devices = new Map([[this.device, "Thunderbird"]]);
+      for (const node of doc?.querySelectorAll("EndpointData[id], PrivateEndpointData[id]") || []) {
+        const id = deviceId(node.getAttribute("id"));
+        if (id) devices.set(id, node.querySelector("EpName")?.textContent.trim() ||
+          devices.get(id) || this.devices.get(id) || "Messenger device");
+      }
+      this.devices = devices;
+      for (const [id, logout] of this.deviceLogouts) {
+        if (logout.acknowledged && !devices.has(id)) logout.finish();
+      }
     }
 
     receive(frame) {
@@ -221,7 +305,18 @@ globalThis.MsnpSession = (() => {
         const response = challengeResponse(args.at(-1));
         this.ns.request("QRY", [product], response).catch(error => this.fail(error));
       } else if (command === "OUT") {
-        this.fail(new Error(args[0] === "OTH" ? "Another session signed this account out." : "The notification server ended the session."));
+        const remote = args[0] === "OTH";
+        const error = new Error(remote ? "Another device signed this Messenger account out." : "The notification server ended the session.");
+        if (remote) error.code = "remote-signout";
+        this.fail(error);
+      } else if (command === "UBN" && ["4", "8"].includes(args[1]) && payload &&
+          identity(args[0]) === this.username.toLowerCase()) {
+        const senderId = deviceId(args[0].split(";")[1]);
+        if (senderId && senderId !== this.device && ["goawyplzthxbye", "goawyplzthxbye-nomorempop", "gtfo"].includes(decode.decode(payload))) {
+          const error = new Error("Another device signed this Messenger account out.");
+          error.code = "remote-signout";
+          this.fail(error);
+        }
       } else if (command === "QNG") {
         this.schedulePing(Number(args[0]) || 60);
       } else if (["SDG", "NFY", "PUT"].includes(command)) {
@@ -230,23 +325,44 @@ globalThis.MsnpSession = (() => {
         const offset = command === "ILN" ? 1 : 0;
         if (args[offset + 1]?.includes(";via=9:")) return;
         const email = identity(args[offset + 1]);
-        const nameIndex = offset + (command === "ILN" && /^\d+$/.test(args[offset + 2]) ? 3 : 2);
+        const capsPattern = /^\d+(?::\d+)?$/;
+        const separateNetworkId = command === "ILN" && /^\d+$/.test(args[offset + 2]) &&
+          (args.length - offset >= 6 || !/^\d+:/.test(args[offset + 1]) || !capsPattern.test(args[offset + 3]));
+        const nameIndex = offset + (separateNetworkId ? 3 : 2);
         let name = args[nameIndex] || email;
         try { name = decodeURIComponent(name); } catch {}
-        this.updateContact(email, { status: args[offset], name });
-      } else if (command === "FLN") {
-        this.updateContact(identity(args[0]), { status: "FLN" });
-      } else if (command === "UBX" && payload) {
-        const doc = new DOMParser().parseFromString(decode.decode(payload), "text/xml");
-        if (identity(args[0]) === this.username.toLowerCase() && doc.documentElement.localName === "Data") {
-          const devices = new Map([[this.device, "Thunderbird"]]);
-          for (const node of doc.querySelectorAll("EndpointData[id], PrivateEndpointData[id]")) {
-            const id = node.getAttribute("id").replace(/^\{|\}$/g, "").toLowerCase();
-            if (!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id)) continue;
-            devices.set(id, node.querySelector("EpName")?.textContent.trim() ||
-              devices.get(id) || this.devices.get(id) || "Messenger device");
+        const patch = { status: args[offset], name };
+        const caps = args[nameIndex + 1];
+        if (capsPattern.test(caps)) {
+          const [basic, extra = 0] = caps.split(":").map(Number);
+          if (basic <= 0xffffffff && extra <= 0xffffffff) {
+            patch.capabilities = basic;
+            patch.extendedCapabilities = extra;
           }
-          if (devices.size > 1 || doc.querySelector("[id]")) this.devices = devices;
+        }
+        const object = args[nameIndex + 2];
+        if (object === "0") patch.avatarDescriptor = null;
+        else if (object) {
+          try {
+            const descriptor = decodeURIComponent(object);
+            if (/^<msnobj(?:\s|\/?>)/i.test(descriptor)) patch.avatarDescriptor = descriptor;
+          } catch {}
+        }
+        this.updateContact(email, patch);
+      } else if (command === "FLN") {
+        if (!args[0]?.includes(";via=9:")) {
+          this.updateContact(identity(args[0]), { status: "FLN", capabilities: 0, extendedCapabilities: 0 });
+        }
+      } else if (command === "UBX" && payload) {
+        if (args[0]?.includes(";via=9:")) return;
+        const own = identity(args[0]) === this.username.toLowerCase();
+        if (!payload.length && own) {
+          this.updateDevices(null);
+          return;
+        }
+        const doc = new DOMParser().parseFromString(decode.decode(payload), "text/xml");
+        if (own && doc.documentElement.localName === "Data" && doc.querySelector("EndpointData[id], PrivateEndpointData[id]")) {
+          this.updateDevices(doc);
         }
         const psm = doc.getElementsByTagName("PSM")[0];
         if (psm) this.updateContact(identity(args[0]), { text: psm.textContent });
@@ -282,6 +398,7 @@ globalThis.MsnpSession = (() => {
     disconnect() {
       if (this.signal.aborted) return;
       this.connected = false;
+      for (const logout of this.deviceLogouts.values()) logout.finish(new Error("Messenger disconnected."));
       clearTimeout(this.pingTimer);
       clearTimeout(this.refreshTimer);
       const ns = this.ns;

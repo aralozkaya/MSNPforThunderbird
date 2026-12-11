@@ -38,11 +38,10 @@ globalThis.MsnpSoap = (() => {
         credentials: "omit", cache: "no-store", redirect: "error", referrerPolicy: "no-referrer",
         body, signal: controller.signal,
       });
-      if (!response.ok) {
-        throw Object.assign(new Error(`The Messenger service returned HTTP ${response.status}.`), {
-          status: response.status, code: "SOAP_HTTP",
-        });
-      }
+      const httpError = () => Object.assign(new Error(`The Messenger service returned HTTP ${response.status}.`), {
+        status: response.status, code: "SOAP_HTTP",
+      });
+      if (!response.ok && !/xml/i.test(response.headers.get("content-type") || "")) throw httpError();
       const reader = response.body.getReader();
       const decoder = new TextDecoder("utf-8", { fatal: true });
       let length = 0;
@@ -66,7 +65,7 @@ globalThis.MsnpSoap = (() => {
       const doc = new DOMParser().parseFromString(xml, "application/xml");
       const root = doc.documentElement;
       if (root.namespaceURI !== envelope || root.localName !== "Envelope") {
-        throw new Error();
+        throw response.ok ? new Error() : httpError();
       }
       const soapBody = Array.from(root.children).find(child =>
         child.namespaceURI === envelope && child.localName === "Body");
@@ -74,6 +73,7 @@ globalThis.MsnpSoap = (() => {
       if (fault && /(?:^|:)FailedAuthentication$/.test(text(fault, "faultcode"))) {
         throw Object.assign(new Error("The Messenger service rejected the sign-in credentials."), { code: "auth" });
       }
+      if (!response.ok) throw httpError();
       if (!soapBody || fault) {
         throw new Error();
       }

@@ -10,3 +10,4 @@ profiles/
 *.pcap
 *.pcapng
 __pycache__/
+node_modules/

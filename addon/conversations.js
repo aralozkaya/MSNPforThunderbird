@@ -23,9 +23,18 @@ globalThis.MsnpConversations = (() => {
     }
   }
 
+  function applyMessengerEffects(text, format) {
+    const effects = /(?:^|;)[ \t]*EF=([BIUS]{1,4})(?:;|$)/i.exec(format || "")?.[1].toUpperCase() || "";
+    for (const [flag, tag] of [["B", "strong"], ["I", "em"], ["U", "u"], ["S", "strike"]]) {
+      if (effects.includes(flag)) text = "<" + tag + ">" + text + "</" + tag + ">";
+    }
+    return text;
+  }
+
   function prepareForDisplaying(message) {
     const converter = Cc["@mozilla.org/txttohtmlconv;1"].getService(Ci.mozITXTToHTMLConv);
-    message.displayMessage = converter.scanTXT(message.displayMessage, Ci.mozITXTToHTMLConv.kEntities);
+    const escaped = converter.scanTXT(message.displayMessage, Ci.mozITXTToHTMLConv.kEntities);
+    message.displayMessage = applyMessengerEffects(escaped, message.msnpFormat);
   }
 
   function close() {
@@ -83,16 +92,17 @@ globalThis.MsnpConversations = (() => {
   }
 
   function handle(account, type, data) {
-    if (!data?.conversation) return;
+    if (!data?.conversation || (type === "wink" && !msnpWinkPage)) return;
     const key = data.conversation;
     const conv = get(account, key, key.startsWith("sb:") || key.startsWith("circle:") || type === "group");
     switch (type) {
       case "group":
       case "participants":
-        if (conv.isChat) { conv.left = false; conv.setMembers(data.participants); }
+        if (conv.isChat) { conv.left = false; conv.setMembers(data.participants); MsnpChatControls.refresh(); }
         break;
       case "message": {
         const flags = { incoming: true, delayed: !!data.offline };
+        if (data.format) flags.msnpFormat = data.format;
         if (data.remoteId) flags.remoteId = data.remoteId;
         if (Number.isFinite(data.time)) flags.time = data.time;
         if (!conv.isChat) conv.updateTyping(Ci.prplIConvIM.NOT_TYPING);
@@ -108,6 +118,15 @@ globalThis.MsnpConversations = (() => {
           clearTimeout(conv.typingExpiry);
           conv.typingExpiry = setTimeout(() => conv.updateTyping(Ci.prplIConvIM.NOT_TYPING), 8000);
         }
+        break;
+      case "emoticon":
+      case "wink":
+      case "voiceClip":
+        MsnpFileDialogs.receiveMedia(conv, type, data);
+        break;
+      case "fileOffer":
+      case "fileState":
+        MsnpFileDialogs.handle(conv, type, data);
         break;
       case "chatError":
         conv.writeMessage("", data.message, { system: true, error: true });

@@ -1,0 +1,217 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const { test } = require("node:test");
+const vm = require("node:vm");
+const { webcrypto } = require("node:crypto");
+
+const peer = "buddy@example.invalid";
+const owner = "owner@example.invalid";
+const tick = () => new Promise(resolve => setImmediate(resolve));
+
+function setup({requestObject, supportStorage = false, conflictAnswer} = {}) {
+  const flags = {
+    STATUS_AVAILABLE: 7, STATUS_UNAVAILABLE: 6, STATUS_AWAY: 5, STATUS_IDLE: 4, STATUS_OFFLINE: 1, STATUS_INVISIBLE: 2,
+  };
+  const calls = [];
+  const intervals = new Map();
+  const prefs = new Map();
+  const picture = new Uint8Array([1, 2, 3]);
+  let remote = null;
+  const nsIFileURL = {};
+  const globalUserStatus = {getUserIcon: () => ({
+    QueryInterface(interfaceId) {
+      assert.equal(interfaceId, nsIFileURL);
+      return {file: {path: "profile-icon.png"}};
+    },
+  })};
+  const context = {
+    URL,
+    atob,
+    crypto: webcrypto,
+    Ci: {imIStatusInfo: flags, prplIAccount: {NO_ERROR: 0}, nsIFileURL},
+    ChromeUtils: {importESModule(uri) {
+      if (uri.endsWith("IMServices.sys.mjs")) return {IMServices:{core:{globalUserStatus}}};
+      return {GenericAccountBuddyPrototype: {}, GenericAccountPrototype: {
+        _init(protocol, account) {
+          this.imAccount = account;
+          this.name = account.name;
+          this.prefs = {
+            prefHasUserValue: key => prefs.has(key),
+            getStringPref: (key, fallback) => prefs.get(key) ?? fallback,
+            setStringPref: (key, value) => prefs.set(key, value),
+            getBoolPref: (key, fallback) => prefs.get(key) ?? fallback,
+            setBoolPref: (key, value) => prefs.set(key, value),
+            getIntPref: (key, fallback) => prefs.get(key) ?? fallback,
+            setIntPref: (key, value) => prefs.set(key, value),
+            clearUserPref: key => prefs.delete(key),
+          };
+        },
+        getBool: key => prefs.get(key) ?? key === "syncPicture",
+        reportConnecting() { this.connecting = true; },
+        reportConnected() { this.connecting = false; this.connected = true; },
+        reportDisconnecting() {},
+        reportDisconnected() { this.connected = false; },
+        WARN(message) { calls.push(["warn", message]); },
+      }};
+    }},
+    MsnpChatControls: {refresh() {}},
+    MsnpSettings: {read: () => ({authUrl:"https://example.invalid"})},
+    MsnpMedia: {descriptor: () => ({type:3}), base64: bytes => Buffer.from(bytes).toString("base64")},
+    MsnpProfile: {
+      raster: bytes => ({bytes, dataURI:"data:image/png;base64,test"}),
+      read: async () => ({profileId:"test", avatarUrl: remote && "https://example.invalid/avatar"}),
+      readAvatar: async () => ({bytes: remote}),
+      async setAvatar(options) { calls.push(["storage", options.bytes]); remote = options.bytes; },
+    },
+    MsnpSession: class {
+      constructor() {
+        this.chats = {async requestObject(name, descriptor, options) {
+          calls.push(["download", name, descriptor, options.background]);
+          return requestObject ? requestObject(descriptor) : picture;
+        }};
+        if (supportStorage) this.profileOptions = {url:"https://example.invalid/storage", ticket:"fixture"};
+      }
+      async connect() {}
+      disconnect() {}
+      async setPicture(bytes) { calls.push(["presence", bytes]); }
+      async setDisplayName() {}
+    },
+    Services: {
+      uuid: {generateUUID: () => "{mock}"},
+      wm: {getMostRecentWindow: () => conflictAnswer !== undefined ? {} : null},
+      prompt: {confirmEx() { calls.push(["conflict"]); return conflictAnswer; }},
+    },
+    IOUtils: {async read(path) { assert.equal(path,"profile-icon.png"); return picture; }},
+    setTimeout,
+    setInterval(callback, ms) { intervals.set(1,{callback,ms}); return 1; },
+    clearInterval(id) { intervals.delete(id); },
+  };
+  vm.createContext(context);
+  vm.runInContext(readFileSync("addon/profileSync.js","utf8"),context);
+  vm.runInContext(readFileSync("addon/account.js","utf8"),context);
+  const adapter = context.MsnpAccount({active:true,accounts:new Set()}, {}, {
+    name:owner, statusInfo:{statusType:flags.STATUS_AVAILABLE},
+  });
+  adapter.buddies.set(peer,{setStatus() {}});
+  adapter.contacts.set(peer,{avatarDescriptor:"picture-a", status:"NLN", listMask:1});
+  return {adapter,calls,intervals,prefs,globalUserStatus,picture,changeServer: bytes => {remote = bytes;}};
+}
+
+test("online avatars appear in the contact row on login, every ten minutes and on manual refresh", async () => {
+  const {adapter,calls,intervals} = setup();
+  adapter.startSession("fixture");
+  await tick();
+  assert.deepEqual(calls[0],["download",peer,"picture-a",true]);
+  assert.equal(adapter.buddies.get(peer).buddyIconFilename,"data:image/png;base64,test");
+  assert.equal(intervals.get(1).ms,600000);
+  intervals.get(1).callback();
+  await tick();
+  await adapter.downloadAvatar(peer);
+  assert.deepEqual(calls.filter(([kind]) => kind === "download").map(call => call[3]),[true,true,false]);
+  adapter.disconnect();
+  assert.equal(intervals.size,0);
+});
+
+test("an in-flight avatar is reused by manual refresh and discarded after disconnect", async () => {
+  let deliver;
+  const {adapter,calls,picture} = setup({requestObject: () => new Promise(resolve => {deliver=resolve;})});
+  adapter.startSession("fixture");
+  await tick();
+  const manual = adapter.downloadAvatar(peer);
+  adapter.disconnect();
+  deliver(picture);
+  await manual;
+  assert.equal(calls.filter(([kind]) => kind === "download").length,1);
+  assert.equal(adapter.buddies.get(peer).buddyIconFilename,undefined);
+});
+
+test("a native profile picture selection made offline publishes via storage and presence on login", async () => {
+  const {adapter,calls,prefs,globalUserStatus,picture} = setup({supportStorage:true});
+  adapter.queueGlobalPicture();
+  assert.equal(prefs.get("pictureChosen"), true);
+  adapter.startSession("fixture");
+  await tick();
+  await adapter.profileWrites;
+  assert.deepEqual(calls.filter(call => call[0] !== "download"),[["storage",picture],["presence",picture]]);
+  assert.ok(prefs.has("pictureSyncBaseline"));
+  globalUserStatus.getUserIcon = () => null;
+  adapter.queueGlobalPicture();
+  await adapter.profileWrites;
+  assert.deepEqual(calls.slice(-2),[["storage",null],["presence",null]]);
+  adapter.disconnect();
+});
+
+test("a roaming change becomes an account override and does not change the global picture", async () => {
+  const {adapter,calls,prefs,globalUserStatus,changeServer} = setup({supportStorage:true});
+  adapter.startSession("fixture");
+  await tick();
+  await adapter.profileWrites;
+  const incoming = new Uint8Array([4, 5, 6]);
+  changeServer(incoming);
+  adapter.refreshOwnPicture();
+  await adapter.profileWrites;
+  assert.equal(prefs.get("overridePicture"), "BAUG");
+  assert.deepEqual(calls.at(-1), ["presence", incoming]);
+  globalUserStatus.getUserIcon = () => null;
+  adapter.queueGlobalPicture();
+  await adapter.profileWrites;
+  assert.deepEqual(calls.at(-1), ["presence", incoming]);
+  await adapter.selectPicture(undefined);
+  assert.equal(prefs.has("overridePicture"), false);
+  assert.deepEqual(calls.slice(-2), [["storage", null], ["presence", null]]);
+  adapter.disconnect();
+});
+
+test("a deferred conflict leaves both pictures intact and avoids repeating the prompt", async () => {
+  const {adapter,calls,prefs,changeServer,picture} = setup({supportStorage:true, conflictAnswer: 2});
+  changeServer(new Uint8Array([6]));
+  adapter.startSession("fixture");
+  await tick();
+  await adapter.profileWrites;
+  adapter.refreshOwnPicture();
+  await adapter.profileWrites;
+  assert.deepEqual(calls.filter(([kind]) => kind !== "download"), [["conflict"], ["presence", picture]]);
+  assert.equal(prefs.has("overridePicture"), false);
+  adapter.disconnect();
+});
+
+test("keeping the local picture resolves a conflict by uploading it once", async () => {
+  const {adapter,calls,changeServer,picture} = setup({supportStorage:true, conflictAnswer: 0});
+  changeServer(new Uint8Array([6]));
+  adapter.startSession("fixture");
+  await tick();
+  await adapter.profileWrites;
+  adapter.refreshOwnPicture();
+  await adapter.profileWrites;
+  assert.deepEqual(calls.filter(([kind]) => kind !== "download"),
+    [["conflict"], ["storage", picture], ["presence", picture]]);
+  adapter.disconnect();
+});
+
+test("disabling sync retains the local picture even when the server has another one", async () => {
+  const {adapter,calls,changeServer,picture,prefs} = setup({supportStorage:true, conflictAnswer: 1});
+  changeServer(new Uint8Array([6]));
+  prefs.set("syncPicture", false);
+  adapter.startSession("fixture");
+  await tick();
+  await adapter.profileWrites;
+  assert.deepEqual(calls.filter(([kind]) => kind !== "download"), [["presence", picture]]);
+  assert.equal(prefs.has("pictureSyncBaseline"), false);
+  adapter.disconnect();
+});
+
+test("a service without roaming storage still advertises the native profile picture", async () => {
+  const {adapter,calls,picture} = setup();
+  adapter.queueGlobalPicture();
+  adapter.startSession("fixture");
+  await tick();
+  await adapter.profileWrites;
+  adapter.disconnect();
+  adapter.startSession("fixture");
+  await tick();
+  await adapter.profileWrites;
+  assert.deepEqual(calls.filter(call => call[0] !== "download"),[["presence",picture],["presence",picture]]);
+  adapter.disconnect();
+});

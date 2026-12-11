@@ -1,0 +1,9 @@
+{
+  "name": "msnp-for-thunderbird",
+  "license": "0BSD",
+  "private": true,
+  "dependencies": {
+    "@ruffle-rs/ruffle": "0.8.0",
+    "libarchive.js": "2.0.2"
+  }
+}
