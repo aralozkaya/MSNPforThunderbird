@@ -47,15 +47,19 @@ globalThis.MsnpFileDialogs = (() => {
     }
   }
 
-  async function accept(conv, id, isCurrent = () => true) {
+  async function accept(conv, id, offerToken, isCurrent = () => true) {
     const event = conv.offers?.get(id);
-    if (!event) throw new Error("Choose a pending file invitation in this conversation.");
+    if (event?.status !== "offered" || event.offerToken !== offerToken) {
+      throw new Error("The selected Messenger file invitation is no longer pending.");
+    }
     const chats = conv._account.session.chats;
     const safeName = event.name.replace(/[\\/:*?"<>|\x00-\x1f\x7f]/g, "_").replace(/^\.+|[. ]+$/g, "");
     const selected = await pick(picker.modeSave, "Save file from " + event.sender, safeName || "download");
     if (!selected || !isCurrent()) return;
-    const sameOffer = () => conv.offers?.get(id)?.offerToken === event.offerToken;
-    if (!sameOffer()) throw new Error("The Messenger file invitation changed while the save dialog was open.");
+    const current = conv.offers?.get(id);
+    if (current?.status !== "offered" || current.offerToken !== offerToken) {
+      throw new Error("The Messenger file invitation changed while the save dialog was open.");
+    }
     const destination = selected.file.path;
     const staging = await IOUtils.createUniqueFile(PathUtils.parent(destination), ".msnp-transfer", 0o600);
     const sink = {
@@ -64,7 +68,7 @@ globalThis.MsnpFileDialogs = (() => {
       abort: () => IOUtils.remove(staging, {ignoreAbsent: true}),
     };
     if (!isCurrent()) { await sink.abort(); return; }
-    await chats.acceptFile(id, sink, event.offerToken);
+    await chats.acceptFile(id, sink, offerToken);
   }
 
   function handle(conv, type, event) {

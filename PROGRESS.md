@@ -173,3 +173,7 @@ All 17 Node tests and actionlint passed. The new regression coverage checks stal
 Preserved both storage and presence errors when a picture sync fails twice. Block and Unblock now reconcile the requested notification state from a fresh SOAP roster when an earlier update was incomplete. File actions and status updates use the offer instance so a late event or stale menu cannot hide or cancel a replacement offer.
 
 All 21 Node tests, the full XPI build, and actionlint passed. Added regressions for Block retry, reversing to Unblock after a partial failure, double picture failures, and late file events.
+
+## CodeRabbit review, fourth pass
+
+CodeRabbit approved the third pass and identified two other file-offer edge cases in its architecture review. Accept now carries the offer token from the displayed menu entry through the save dialog. An incoming BYE with a different session ID cannot close the current file transfer.

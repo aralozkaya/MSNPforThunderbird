@@ -32,6 +32,12 @@ for (const version of [1, 2]) {
       await flush();
       const offer = events.find(([name]) => name === "fileOffer")?.[1];
       assert.ok(offer);
+      const live = receive.calls.get(offer.id);
+      await receive.control(live.bridge, {
+        id: offer.id, first: "BYE MSNMSGR:" + to + " MSNSLP/1.0", session: live.session + 1,
+        headers: new Map([["to", "<msnmsgr:" + to + ">"], ["from", "<msnmsgr:" + from + ">"]]),
+      });
+      assert.equal(receive.calls.get(offer.id), live);
       let finished = false;
       let staleAborted = false;
       await assert.rejects(receive.accept(offer.id, {abort:async()=>{staleAborted=true;}}, Symbol()), /invitation has ended/);
@@ -91,7 +97,7 @@ for (const version of [1, 2]) {
   });
 }
 
-test("a delayed terminal event cannot remove a replacement file offer", () => {
+test("an old file offer cannot be accepted or remove a replacement", async () => {
   globalThis.Ci = {nsIFilePicker:{}};
   globalThis.MsnpChatControls = {refresh() {}};
   require("../addon/fileDialogs.js");
@@ -102,6 +108,7 @@ test("a delayed terminal event cannot remove a replacement file offer", () => {
   MsnpFileDialogs.handle(conv, "fileOffer", replacement);
   MsnpFileDialogs.handle(conv, "fileState", {...old, status:"cancelled"});
   assert.equal(conv.offers.get("fixture"), replacement);
+  await assert.rejects(MsnpFileDialogs.accept(conv, "fixture", old.offerToken), /no longer pending/);
   MsnpFileDialogs.handle(conv, "fileState", {...replacement, status:"cancelled"});
   assert.equal(conv.offers.size, 0);
 });

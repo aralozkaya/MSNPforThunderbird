@@ -341,6 +341,7 @@ globalThis.MsnpTransfers = (() => {
         await bridge.reply(slp, "200 OK", "transresp", "Bridge: TCPv1\r\nListening: false\r\n" +
           nonce + ": {00000000-0000-0000-0000-000000000000}");
       } else if (first.startsWith("BYE ")) {
+        if (session !== call.session) return;
         const unconfirmed = call.outgoing && call.status === "transferring" && call.transferred === call.size;
         await this.end(call, unconfirmed ? "delivery unconfirmed" : "cancelled");
       } else if (type === sessionType && first.startsWith("MSNSLP/1.0 ") && session === call.session) {
