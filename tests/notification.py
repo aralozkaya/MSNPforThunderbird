@@ -108,6 +108,13 @@ const [sources, port, done] = arguments;
     if (group.status !== "FLN" || group.participants.includes("member-only@example.invalid")) {
       throw new Error("Circle departure left a stale participant online.");
     }
+    session.receive({command:"NFY", args:["DEL"], payload:encoded(
+      "Routing: 1.0\r\nFrom: 9:" + circle + "\r\n\r\nReliability: 1.0\r\n\r\nNotification: 1.0\r\nUri: /circle\r\n\r\n")});
+    if (session.circles.has(circle) || !group.removed || group.listMask) throw new Error("Circle deletion stayed visible.");
+    await session.refreshContacts();
+    if (!session.circles.has(circle) || group.removed || !(group.listMask & 1)) {
+      throw new Error("A restored Circle still looked removed to the buddy list.");
+    }
     const remote = "12345678-1234-5678-1234-567800000002";
     if (session.devices.get(remote) !== "Laptop") throw new Error("Remote endpoint missing.");
     for (const id of [session.device, "not-a-device", "12345678-1234-5678-1234-567800000001"]) {

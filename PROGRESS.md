@@ -217,3 +217,9 @@ Azul's Circle `BreakConnection` supports a caller leaving. The operation for rem
 Disposable Thunderbird 162.0 and 153.9.0 ESR profiles verified the **You**, **Owner**, **Administrator**, and **Member** labels, role changes, and submitting the invitation form for an offline Circle. Synthetic notification and SOAP tests on both channels verified a fresh role check, pending-invitation deduplication, use of a previously created invitation contact, and rejection of service errors. All 30 Node tests passed. Builds are `.build/msnp-circle-roles-lite.xpi` and `.build/msnp-circle-roles-ruffle.xpi`. The next live check is an invitation round trip with an authorized peer.
 
 The Ruffle runtime test also passed all 15 default wink previews on monthly after making the test wait for the picker to reopen between previews. Both channels passed the updated Azul-shaped notification and SOAP fixtures and the native switchboard check.
+
+### PR #3 CodeRabbit review
+
+A Circle restored by an address-book sync after `NFY DEL` now clears its removal flag. The notification fixture reproduced the stale flag before the fix and passed after it. Native Circle tests now wait for invitation and participant popup states with a bounded timeout. Circle capability aggregation follows Msngr’s per-member model. Azul relays Circle messages to joined sessions without using the nudge capability mask to select a recipient endpoint. [Azul Circle delivery](https://github.com/CubeNotFound/CrossTalk-AZUL-fork/blob/3b5543c34c74a34c25e232daf2962c9b7133cbec/core/backend.py#L1965-L1986)
+
+All 30 Node tests passed. The rebuilt Lite and Ruffle XPIs and the notification and native runtime tests passed on Thunderbird 162.0 and 153.9.0 ESR. The next step is CodeRabbit’s re-review. [PR #3](https://github.com/aralozkaya/MSNPforThunderbird/pull/3)

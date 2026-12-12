@@ -71,7 +71,7 @@ globalThis.MsnpCircles = (() => {
       const roles = new Map([...circle.directory.values()].filter(member => member.accepted)
         .map(member => [member.email, member.role]));
       const participants = [...new Set([this.ownEmail, ...roles.keys(), ...circle.online.keys()])];
-      this.session.updateContact(email, {name, guid, networkId, blocked, listMask: blocked ? 5 : 3,
+      this.session.updateContact(email, {name, guid, networkId, blocked, removed: false, listMask: blocked ? 5 : 3,
         status: recipients.length ? "NLN" : "FLN", participants, memberRoles: roles,
         canInvite: canInvite(circle.directory.get(this.ownEmail)),
         canNudge: recipients.length > 0 && recipients.every(supportsNudge)});
@@ -183,7 +183,7 @@ globalThis.MsnpCircles = (() => {
       if (frame.command !== "SDG") {
         if (frame.args[0] === "DEL") {
           const uri = headers.get("uri");
-          const member = /^\/circle\/roster\(IM\)\/user\(1:([^)]+)\)$/.exec(uri)?.[1].toLowerCase();
+          const member = uri?.match(/^\/circle\/roster\(IM\)\/user\(1:([^)]+)\)$/)?.[1].toLowerCase();
           if (member) this.updatePresence(key, member, {status: "FLN"});
           if (uri === "/circle") {
             this.groups.delete(key);

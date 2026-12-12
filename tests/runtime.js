@@ -410,15 +410,19 @@ async function run() {
       }
       roles.set(synthetic, "administrator");
       adapter.updateContact({email: circle, memberRoles: roles, canInvite: true});
+      async function waitForPopup(popup, state) {
+        if (!popup) throw new Error("Expected a Circle popup.");
+        for (let i = 0; i < 30 && popup.state !== state; i++) await delay(50);
+        if (popup.state !== state) throw new Error(`Expected Circle popup to be ${state}, saw ${popup.state}.`);
+      }
       const address = "invitee@example.invalid";
       invite.doCommand();
-      await delay(75);
       const invitation = view.querySelector('[aria-label="Invite group member"]');
-      if (invitation.state !== "open") throw new Error("The Circle invitation form did not open.");
+      await waitForPopup(invitation, "open");
       invitation.querySelector("input").value = address;
       action("send-invitation").doCommand();
-      await delay(50);
-      if (invited?.key !== groupKey || invited.email !== address || invitation.state !== "closed") {
+      await waitForPopup(invitation, "closed");
+      if (invited?.key !== groupKey || invited.email !== address) {
         throw new Error("The invitation form did not dispatch the Circle invitation.");
       }
       if (!view.inputBox.disabled || !action("nudge")?.hidden ||
@@ -439,18 +443,17 @@ async function run() {
       if (submitted?.key !== groupKey || submitted.text !== "Hello group") throw new Error("Group send used the wrong channel.");
 
       async function showMemberMenu() {
+        await waitForPopup(menu, "closed");
         const item = participant();
         const bounds = item.getBoundingClientRect();
         main.synthesizeMouseEvent("contextmenu", bounds.left + bounds.width / 2, bounds.top + bounds.height / 2,
           {button: 2, clickCount: 1, inputSource: main.MouseEvent.MOZ_SOURCE_MOUSE});
-        await delay(50);
+        await waitForPopup(menu, "open");
       }
       const add = menu.querySelector('[data-msnp-action="member-add"]');
       const dm = menu.querySelector('[data-msnp-action="member-message"]');
       await showMemberMenu();
-      if (menu.state !== "open" || add.hidden || dm.hidden) {
-        throw new Error(`The native participant menu lacks Messenger actions (${menu.state}, ${add.hidden}, ${dm.hidden}).`);
-      }
+      if (add.hidden || dm.hidden) throw new Error("The native participant menu lacks Messenger actions.");
       dm.doCommand();
       menu.hidePopup();
       const direct = adapter.conversations.get(peer);
@@ -467,6 +470,7 @@ async function run() {
       await showMemberMenu();
       if (!add.hidden || dm.hidden) throw new Error("The participant menu offered to add an existing contact.");
       menu.hidePopup();
+      await waitForPopup(menu, "closed");
       participant().dispatchEvent(new main.MouseEvent("click", {bubbles:true, detail:2}));
       if (list.selectedItem?.conv?.target?.name !== peer || list.selectedItem.conv.isChat) {
         throw new Error("Thunderbird's native participant double-click did not focus a private conversation.");

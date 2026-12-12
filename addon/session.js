@@ -58,7 +58,7 @@ globalThis.MsnpSession = (() => {
   }
 
   function viaCircle(raw) {
-    return /;via=9:([^;]+)/i.exec(raw)?.[1];
+    return raw.match(/;via=9:([^;]+)/i)?.[1];
   }
 
   function deviceId(raw) {
@@ -364,7 +364,7 @@ globalThis.MsnpSession = (() => {
         }
         const circle = viaCircle(raw);
         if (circle) {
-          patch.networkId = Number(/^\d+(?=:)/.exec(raw)?.[0] || (separateNetworkId ? args[offset + 2] : 1));
+          patch.networkId = Number(raw.match(/^\d+(?=:)/)?.[0] || (separateNetworkId ? args[offset + 2] : 1));
           this.circles.updatePresence(circle, email, patch);
           return;
         }
