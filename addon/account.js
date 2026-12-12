@@ -6,6 +6,7 @@ globalThis.MsnpAccount = (() => {
   const { IMServices } = ChromeUtils.importESModule("resource:///modules/IMServices.sys.mjs");
   const status = Ci.imIStatusInfo;
   const avatarInterval = 10 * 60 * 1000;
+  const rejectedPassword = "The Messenger service rejected your sign-in. Check your email address and password.";
   const statuses = {
     NLN: status.STATUS_AVAILABLE, BSY: status.STATUS_UNAVAILABLE, PHN: status.STATUS_UNAVAILABLE,
     AWY: status.STATUS_AWAY, BRB: status.STATUS_AWAY, LUN: status.STATUS_AWAY,
@@ -28,7 +29,7 @@ globalThis.MsnpAccount = (() => {
       // Thunderbird also uses this key for saved passwords and chat history.
       return this.name.toLowerCase() + "." + this.imAccount.id;
     },
-    connect() { this.startSession(this.imAccount.password, true); },
+    connect() { this.startSession(undefined, true); },
     startSession(password, nativeLogin = false) {
       if (this.session || this.connecting || this.connected) return;
       const retryingAuth = this.imAccount.connectionErrorReason === Ci.prplIAccount.ERROR_AUTHENTICATION_FAILED;
@@ -41,27 +42,33 @@ globalThis.MsnpAccount = (() => {
       try { endpoints = MsnpSettings.read(this); }
       catch (err) { this.finish(Ci.prplIAccount.ERROR_INVALID_SETTINGS, err.message); return; }
       const authOrigin = new URL(endpoints.authUrl).origin;
-      if (this.reconnectPassword?.origin !== authOrigin || retryingAuth) this.reconnectPassword = null;
-      if (nativeLogin) {
-        password = this.reconnectPassword?.value ||
-          (this.prefs.getStringPref("credentialOrigin", "") === authOrigin && !retryingAuth ? password : "");
+      let saved = false;
+      let cached = nativeLogin && this.reconnectPassword?.origin === authOrigin ? this.reconnectPassword : null;
+      if (cached) {
+        password = cached.value;
+      } else if (nativeLogin && this.prefs.getStringPref("credentialOrigin", "") === authOrigin) {
+        password = this.imAccount.password;
+        saved = Boolean(password);
       }
       if (nativeLogin && !password) {
         const entry = { value: "" };
-        const remember = { value: false };
-        if (!Services.prompt.promptPassword(null, "Messenger sign-in",
-          "Enter your Messenger password for " + authOrigin + ".", entry, "Save password", remember) || !entry.value) {
-          this.finish(Ci.prplIAccount.ERROR_INVALID_SETTINGS, "Enter a password for the configured sign-in service.");
+        const remember = { value: true };
+        const message = "Enter the Messenger password for " + this.name + " at " + authOrigin + ".";
+        if (!Services.prompt.promptPassword(null, "Messenger sign-in", retryingAuth ? rejectedPassword + "\n\n" + message : message,
+          entry, "Save password", remember) || !entry.value) {
+          this.finish(retryingAuth ? Ci.prplIAccount.ERROR_AUTHENTICATION_FAILED : Ci.prplIAccount.ERROR_INVALID_SETTINGS,
+            retryingAuth ? rejectedPassword : "Enter a password for the configured sign-in service.");
           return;
         }
         password = entry.value;
-        this.reconnectPassword = {origin: authOrigin, value: password};
-        if (remember.value) this.rememberForOrigin(authOrigin, password);
+        cached = this.reconnectPassword = {origin: authOrigin, value: password, save: remember.value};
       }
+      if (!this.provider.active || !this.connecting) return;
       if (!this.prefs.prefHasUserValue("deviceId")) {
         this.prefs.setStringPref("deviceId", Services.uuid.generateUUID().toString());
       }
       const info = this.imAccount.statusInfo;
+      let authenticated = false;
       const session = new MsnpSession({
         username: this.name, password, endpoints,
         deviceId: this.prefs.getStringPref("deviceId"), displayName: this.effectiveDisplayName(),
@@ -69,6 +76,13 @@ globalThis.MsnpAccount = (() => {
         fetchOffline: this.getBool("receiveOffline"),
         initialStatus: presence(info), initialText: info.statusText || "",
         onState: stage => { if (this.session === session && this.connecting) this.reportConnecting(stage); },
+        onAuthenticated: () => {
+          authenticated = true;
+          if (this.session === session && cached?.save) {
+            cached.save = false;
+            this.rememberForOrigin(cached);
+          }
+        },
         onRoster: contacts => {
           if (this.session !== session) return;
           const forward = new Set(contacts.map(contact => this.normalize(contact.email)));
@@ -102,7 +116,21 @@ globalThis.MsnpAccount = (() => {
           }, avatarInterval);
           this.refreshOwnPicture();
         }
-      }, err => { if (this.session === session) this.failed(err); });
+      }, error => {
+        if (this.session !== session) return;
+        const rejected = !authenticated && (error?.code === "auth" || error?.code === 911);
+        if (rejected && nativeLogin) {
+          this.reconnectPassword = null;
+          if (saved || (cached && this.pendingPasswordSave === cached)) {
+            this.pendingPasswordSave = null;
+            this.prefs.setStringPref("credentialOrigin", "");
+            this.imAccount.save();
+          }
+        }
+        this.failed(error, rejected);
+        if (rejected && nativeLogin && !Services.io?.offline && info.statusType > status.STATUS_OFFLINE &&
+            this.provider.active && this.provider.accounts.has(this)) this.connect();
+      });
     },
     effectiveDisplayName() {
       return this.imAccount.alias?.trim() || IMServices.core.globalUserStatus.displayName?.trim() || this.name;
@@ -149,36 +177,36 @@ globalThis.MsnpAccount = (() => {
           if (showError && win) Services.prompt.alert(win, "Messenger display picture", error.message);
         });
     },
-    async rememberForOrigin(origin, password) {
-      const marker = {};
-      this.pendingPasswordSave = marker;
+    async rememberForOrigin(credential) {
+      const {origin, value: password} = credential;
+      this.pendingPasswordSave = credential;
       const realm = "im://" + this.protocol.id;
       const key = this.normalizedName;
-      this.prefs.clearUserPref("credentialOrigin");
-      Services.prefs.savePrefFile(null);
-      this.imAccount.password = password;
+      this.prefs.setStringPref("credentialOrigin", "");
+      this.imAccount.save();
       try {
-        for (let attempt = 0; attempt < 20 && this.pendingPasswordSave === marker; attempt++) {
+        this.imAccount.password = password;
+        for (let attempt = 0; attempt < 20 && this.pendingPasswordSave === credential; attempt++) {
           const logins = await Services.logins.searchLoginsAsync({origin: realm, httpRealm: realm});
-          if (this.pendingPasswordSave !== marker) return;
+          if (this.pendingPasswordSave !== credential) return;
           if (logins.some(login => login.username === key && login.password === password)) {
-            if (new URL(MsnpSettings.read(this).authUrl).origin === origin) {
-              this.prefs.setStringPref("credentialOrigin", origin);
-            }
+            this.prefs.setStringPref("credentialOrigin", origin);
+            this.imAccount.save();
+            if (this.reconnectPassword === credential) this.reconnectPassword = null;
             return;
           }
           await new Promise(resolve => setTimeout(resolve, 100));
         }
       } catch {
-        // Leave the password unbound when storage or settings verification fails.
+        // Leave the password unbound if Thunderbird's Login Manager cannot confirm the write.
+      } finally {
+        if (this.pendingPasswordSave === credential) this.pendingPasswordSave = null;
       }
     },
-    failed(error) {
-      const auth = error?.code === "auth" || error?.code === "authentication" || error?.code === 911;
-      if (auth) this.reconnectPassword = null;
-      this.finish(auth ? Ci.prplIAccount.ERROR_AUTHENTICATION_FAILED : error?.code === "remote-signout"
+    failed(error, rejected = false) {
+      this.finish(rejected ? Ci.prplIAccount.ERROR_AUTHENTICATION_FAILED : error?.code === "remote-signout"
         ? Ci.prplIAccount.ERROR_OTHER_ERROR : Ci.prplIAccount.ERROR_NETWORK_ERROR,
-        error?.message || "Messenger connection failed.");
+        rejected ? rejectedPassword : error?.message || "Messenger connection failed.");
     },
     disconnect() { this.finish(Ci.prplIAccount.NO_ERROR, ""); },
     finish(reason, message) {
@@ -347,6 +375,10 @@ globalThis.MsnpAccount = (() => {
   return function create(provider, protocol, imAccount) {
     const account = Object.create(accountPrototype);
     account._init(protocol, imAccount);
+    // Accounts created before the wizard recorded the origin use their existing sign-in setting.
+    if (!account.prefs.prefHasUserValue("credentialOrigin")) {
+      account.prefs.setStringPref("credentialOrigin", MsnpSettings.authOrigin(account.getString("authUrl")));
+    }
     Object.assign(account, { provider, session: null, profileWrites: Promise.resolve(), pictureRevision: 0, buddies: new Map(), contacts: new Map(), requests: new Set(), avatarQueue: new Set(), avatarDownloads: new Map(), conversations: new Map() });
     provider.accounts.add(account);
     return account;

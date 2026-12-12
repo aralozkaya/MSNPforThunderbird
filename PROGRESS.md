@@ -177,3 +177,13 @@ All 21 Node tests, the full XPI build, and actionlint passed. Added regressions 
 ## CodeRabbit review, fourth pass
 
 CodeRabbit approved the third pass and identified two other file-offer edge cases in its architecture review. Accept now carries the offer token from the displayed menu entry through the save dialog. An incoming BYE with a different session ID cannot close the current file transfer.
+
+## 0.6.3 Messenger sign-in and protocol icon
+
+The native wizard now associates the password it saves in Thunderbird's Login Manager with the selected HTTPS sign-in origin. Existing accounts with a saved password and no recorded origin adopt their configured sign-in origin. Reconnects reuse that credential. If sign-in rejects it, the adapter asks for a replacement and saves it after the notification server accepts it. Changing the sign-in origin requires a credential for the new origin. Address book, storage, and offline messaging continue to use service tickets.
+
+A CrossTalk Azul request with a synthetic invalid identity returned HTTP 200 with `FailedAuthentication` directly under the SOAP envelope. The parser recognizes that layout and standard SOAP faults. The adjacent Msngr client confirms the HTTP 401 and notification-server `911` rejection paths. Transport and generic SOAP failures retain their own errors.
+
+The protocol uses 16, 32, and 48 pixel PNGs rendered from the adjacent Msngr launcher foreground at revision `c9d0a035f5c9668b6a13775419c27cc9a58abc8f`. The shared source allowlist includes them in `.build/msnp-for-thunderbird-0.6.3-lite.xpi` and `.build/msnp-for-thunderbird-0.6.3-ruffle.xpi`.
+
+All 24 Node tests and the synthetic SOAP checks on Thunderbird 162.0 and 153.9.0 ESR passed. Both channels loaded the icon and reused the wizard password with Connect now and during automatic sign-in after cold restart, for both builds. Both channels also upgraded a disposable 0.6.2 beta profile and reused its existing wizard password automatically. The local builds are ready to install. Restart Thunderbird after updating.

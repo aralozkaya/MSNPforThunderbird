@@ -28,6 +28,7 @@ TEST = r"""
   const ab = "http://www.msn.com/webservices/AddressBook";
   let mock;
   let calls = 0;
+  let status = 200;
   globalThis.fetch = async (url, options) => {
     calls++;
     check(options.credentials === "omit" && options.redirect === "error", "Unsafe SOAP transport");
@@ -36,7 +37,8 @@ TEST = r"""
     const body = mock(url, options.headers.SOAPAction.split("/").pop(), doc);
     const value = new TextEncoder().encode(body);
     let sent = false;
-    return {ok: true, body: {getReader: () => ({async read() {
+    return {ok: status === 200, status, headers: new Headers({"content-type": "text/xml"}),
+      body: {getReader: () => ({async read() {
       if (sent) return {done: true};
       sent = true;
       return {value, done: false};
@@ -139,15 +141,27 @@ TEST = r"""
   const previous = calls;
   await MsnpRoster.fetch({...opts, url: "http://roster.invalid"}).catch(() => {});
   check(calls === previous, "Sent a ticket over HTTP");
-  mock = () => template('<s:Fault><faultcode>wsse:FailedAuthentication</faultcode>'
-    + '<faultstring>untrusted diagnostic</faultstring></s:Fault>');
-  let rejected = false;
-  try {
-    await MsnpAuth.authenticate({url: "https://auth.invalid", username: "user", password: "fake", policy: "MBI", nonce});
-  } catch (error) {
-    rejected = error.code === "auth" && !error.message.includes("untrusted");
+  const fault = '<s:Fault><faultcode>wsse:FailedAuthentication</faultcode>'
+    + '<faultstring>untrusted diagnostic</faultstring></s:Fault>';
+  const passport = 'http://schemas.microsoft.com/Passport/SoapServices/SOAPFault';
+  const azul = '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">'
+    + '<s:Header><psf:pp xmlns:psf="' + passport + '"><psf:authstate>0x80048800</psf:authstate>'
+    + '<psf:reqstatus>0x80048823</psf:reqstatus></psf:pp></s:Header>' + fault + '</s:Envelope>';
+  const fault12 = '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><s:Fault>'
+    + '<s:Code><s:Value>s:Sender</s:Value><s:Subcode><s:Value>wsse:FailedAuthentication</s:Value>'
+    + '</s:Subcode></s:Code></s:Fault></s:Body></s:Envelope>';
+  const options = {url: "https://auth.invalid", username: "user", password: "fake", policy: "MBI", nonce};
+  for (const [httpStatus, reply, code] of [
+    [200, azul, "auth"], [500, template(fault), "auth"], [200, fault12, "auth"],
+    [200, template('<RequestSecurityTokenResponse>' + fault + '</RequestSecurityTokenResponse>'), "auth"],
+    [401, 'Unauthorized', "auth"], [403, 'Forbidden', "SOAP_HTTP"],
+    [500, template('<s:Fault><faultcode>s:Server</faultcode><faultstring>untrusted diagnostic</faultstring></s:Fault>'), "SOAP_HTTP"],
+  ]) {
+    status = httpStatus;
+    mock = () => reply;
+    const error = await MsnpAuth.authenticate(options).catch(error => error);
+    check(error?.code === code && !error.message.includes("untrusted"), "Wrong sign-in classification for HTTP " + status);
   }
-  check(rejected, "Authentication fault was not classified safely");
 })()
 """
 

@@ -6,6 +6,7 @@ const main = Services.wm.getMostRecentWindow("mail:3pane");
 const delay = ms => new Promise(resolve => main.setTimeout(resolve, ms));
 const id = "prpl-msnp18";
 const synthetic = "account@example.invalid";
+const syntheticPassword = "wizard fixture password";
 
 async function wizard() {
   const w = main.openDialog("chrome://messenger/content/chat/imAccountWizard.xhtml", "_blank", "chrome,dialog=no");
@@ -14,6 +15,11 @@ async function wizard() {
     const d = w.document, list = d.getElementById("protolist"), form = d.getElementById("wizard");
     const items = list.querySelectorAll('richlistitem[value="prpl-msnp18"]');
     if (items.length !== 1) throw new Error("Native protocol entry missing or duplicated");
+    const icon = new w.Image();
+    icon.src = items[0].querySelector(".protoIcon").getAttribute("src");
+    await icon.decode();
+    if (!icon.src.endsWith("/protocol-icons/icon.png") || icon.naturalWidth !== 16)
+      throw new Error("Messenger wizard icon missing");
     list.selectedItem = items[0];
     form.advance();
     const name = d.getElementById("name");
@@ -21,6 +27,7 @@ async function wizard() {
     name.dispatchEvent(new w.Event("input", { bubbles: true }));
     form.advance();
     if (form.currentPage.id !== "accountpassword") throw new Error("Password page missing");
+    d.getElementById("password").value = syntheticPassword;
     form.advance();
     await delay(0);
     if (!d.getElementById("msnp-alias-hint") || d.getElementById("alias").value)
@@ -32,23 +39,41 @@ async function wizard() {
     preset.value = "custom";
     preset.dispatchEvent(new w.Event("command", { bubbles: true }));
     if (d.getElementById(id + "-host").value !== "") throw new Error("Custom did not clear server");
-    d.getElementById(id + "-host").value = "messenger.example.invalid";
+    d.getElementById(id + "-host").value = "127.0.0.1";
+    d.getElementById(id + "-port").value = args[0];
     d.getElementById(id + "-authUrl").value = "https://login.example.invalid/RST.srf";
     d.getElementById(id + "-rosterUrl").value = "https://contacts.example.invalid/abservice/abservice.asmx";
     form.advance();
-    d.getElementById("connectNow").checked = false;
+    d.getElementById("connectNow").checked = true;
     form.advance();
+    const account = IMServices.accounts.getAccounts().find(a => a.name === synthetic);
+    try {
+      if (!account.autoLogin || account.prplAccount.wrappedJSObject.session?.options.password !== syntheticPassword)
+        throw new Error("Connect now did not reuse the wizard password");
+    } finally {
+      account.disconnect();
+      account.autoLogin = false;
+      account.save();
+    }
     return restore();
   } finally { if (!w.closed) w.close(); }
 }
 
-function restore() {
+async function restore() {
   IMServices.core.init();
   const a = IMServices.accounts.getAccounts().find(account => account.name === synthetic);
-  if (!a?.prplAccount || a.autoLogin || a.prplAccount.wrappedJSObject.getString("host") !== "messenger.example.invalid") {
+  if (!a?.prplAccount || a.autoLogin !== (op === "restore") || a.prplAccount.wrappedJSObject.getString("host") !== "127.0.0.1") {
     throw new Error("Native saved account or endpoint override missing");
   }
-  return { savedAccount: true, nativeProvider: a.protocol.id, automaticSignIn: a.autoLogin };
+  const adapter = a.prplAccount.wrappedJSObject;
+  if (adapter.prefs.getStringPref("credentialOrigin", "") !== "https://login.example.invalid" || a.password !== syntheticPassword)
+    throw new Error("Wizard password or its sign-in origin was not saved");
+  if (op === "restore") {
+    for (let i = 0; i < 100 && !adapter.session; i++) await delay(50);
+    if (adapter.session?.options.password !== syntheticPassword) throw new Error("Startup sign-in did not reuse the saved password");
+    a.disconnect();
+  }
+  return { savedAccount: true, nativeProvider: a.protocol.id, savedPassword: true, automaticSignIn: a.autoLogin };
 }
 
 async function run() {
@@ -353,6 +378,12 @@ async function run() {
     } finally { tabs.closeTab(tab); }
   }
   if (op === "restore") return restore();
+  if (op === "enable-autologin") {
+    const account = IMServices.accounts.getAccounts().find(a => a.name === synthetic);
+    account.autoLogin = true;
+    account.save();
+    return {automaticSignIn: true};
+  }
   if (op === "wizard") return wizard();
   if (op !== "live") throw new Error("Unknown test operation");
 

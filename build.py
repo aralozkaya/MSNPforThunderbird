@@ -18,6 +18,7 @@ FILES = (
     "manifest.json", "schema.json", "experiment.js", "settings.js",
     "auth.js", "roster.js", "profile.js", "profileSync.js", "transport.js", "offline.js", "p2p.js", "media.js", "transfers.js", "chats.js", "fileDialogs.js", "circles.js", "session.js",
     "conversations.js", "account.js", "statusMenu.js", "emoticon-catalog.json", "chatControls.js", "protocol.js",
+    "protocol-icons/icon.png", "protocol-icons/icon32.png", "protocol-icons/icon48.png",
 )
 
 RUFFLE_SOURCE = "third_party/ruffle"

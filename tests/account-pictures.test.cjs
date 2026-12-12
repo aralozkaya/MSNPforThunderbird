@@ -11,7 +11,8 @@ const owner = "owner@example.invalid";
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
 function setup({requestObject, supportStorage = false, conflictAnswer, rejectStorageWrite = false,
-                rejectPresence = false, requestPassword} = {}) {
+                rejectPresence = false, requestPassword, signIn} = {}) {
+  const authUrl = "https://example.invalid";
   const flags = {
     STATUS_AVAILABLE: 7, STATUS_UNAVAILABLE: 6, STATUS_AWAY: 5, STATUS_IDLE: 4, STATUS_OFFLINE: 1, STATUS_INVISIBLE: 2,
   };
@@ -37,6 +38,7 @@ function setup({requestObject, supportStorage = false, conflictAnswer, rejectSto
       if (uri.endsWith("IMServices.sys.mjs")) return {IMServices:{core:{globalUserStatus}}};
       return {GenericAccountBuddyPrototype: {}, GenericAccountPrototype: {
         _init(protocol, account) {
+          this.protocol = protocol;
           this.imAccount = account;
           this.name = account.name;
           this.prefs = {
@@ -51,15 +53,16 @@ function setup({requestObject, supportStorage = false, conflictAnswer, rejectSto
           };
         },
         getBool: key => prefs.get(key) ?? key === "syncPicture",
+        getString: () => authUrl,
         reportConnecting() { this.connecting = true; },
         reportConnected() { this.connecting = false; this.connected = true; },
-        reportDisconnecting() {},
-        reportDisconnected() { this.connected = false; },
+        reportDisconnecting(reason) { this.imAccount.connectionErrorReason = reason; },
+        reportDisconnected() { this.connected = false; this.connecting = false; },
         WARN(message) { calls.push(["warn", message]); },
       }};
     }},
     MsnpChatControls: {refresh() {}},
-    MsnpSettings: {read: () => ({authUrl:"https://example.invalid"})},
+    MsnpSettings: {read: () => ({authUrl}), authOrigin: value => new URL(value).origin},
     MsnpMedia: {descriptor: () => ({type:3}), base64: bytes => Buffer.from(bytes).toString("base64")},
     MsnpProfile: {
       raster: bytes => ({bytes, dataURI:"data:image/png;base64,test"}),
@@ -72,15 +75,19 @@ function setup({requestObject, supportStorage = false, conflictAnswer, rejectSto
       },
     },
     MsnpSession: class {
-      constructor({password}) {
+      constructor({password, onAuthenticated}) {
         passwords.push(password);
+        this.signIn = async () => {
+          await signIn?.(password);
+          onAuthenticated();
+        };
         this.chats = {async requestObject(name, descriptor, options) {
           calls.push(["download", name, descriptor, options.background]);
           return requestObject ? requestObject(descriptor) : picture;
         }};
         if (supportStorage) this.profileOptions = {url:"https://example.invalid/storage", ticket:"fixture"};
       }
-      async connect() {}
+      async connect() { await this.signIn(); }
       disconnect() {}
       async setPicture(bytes) {
         calls.push(["presence", bytes]);
@@ -93,8 +100,14 @@ function setup({requestObject, supportStorage = false, conflictAnswer, rejectSto
       wm: {getMostRecentWindow: () => conflictAnswer !== undefined ? {} : null},
       prompt: {
         confirmEx() { calls.push(["conflict"]); return conflictAnswer; },
-        promptPassword(win, title, message, entry) { entry.value = requestPassword(); return true; },
+        promptPassword(win, title, message, entry, label, remember) {
+          entry.value = requestPassword(message, remember);
+          return Boolean(entry.value);
+        },
       },
+      logins: {async searchLoginsAsync() {
+        return [{username: adapter.normalizedName, password: adapter.imAccount.password}];
+      }},
     },
     IOUtils: {async read(path) { assert.equal(path,"profile-icon.png"); return picture; }},
     setTimeout,
@@ -104,8 +117,8 @@ function setup({requestObject, supportStorage = false, conflictAnswer, rejectSto
   vm.createContext(context);
   vm.runInContext(readFileSync("addon/profileSync.js","utf8"),context);
   vm.runInContext(readFileSync("addon/account.js","utf8"),context);
-  const adapter = context.MsnpAccount({active:true,accounts:new Set()}, {}, {
-    name:owner, connectionErrorReason:0, statusInfo:{statusType:flags.STATUS_AVAILABLE},
+  const adapter = context.MsnpAccount({active:true,accounts:new Set()}, {id: "prpl-msnp18"}, {
+    name:owner, connectionErrorReason:0, statusInfo:{statusType:flags.STATUS_AVAILABLE}, save() {},
   });
   adapter.buddies.set(peer,{setStatus() {}});
   adapter.contacts.set(peer,{avatarDescriptor:"picture-a", status:"NLN", listMask:1});
@@ -232,11 +245,10 @@ test("a service without roaming storage still advertises the native profile pict
 test("an unsaved replacement password is reused for a reconnect to the same origin", async () => {
   let prompts = 0;
   const {adapter,prefs,passwords} = setup({
-    requestPassword() { prompts++; return "test replacement"; },
+    requestPassword(message, remember) { prompts++; remember.value = false; return "test replacement"; },
   });
-  prefs.set("credentialOrigin", "https://example.invalid");
+  prefs.set("credentialOrigin", "");
   adapter.imAccount.password = "test previous";
-  adapter.imAccount.connectionErrorReason = 4;
   adapter.connect();
   await tick();
   adapter.disconnect();
@@ -247,6 +259,59 @@ test("an unsaved replacement password is reused for a reconnect to the same orig
   assert.equal(prompts, 1);
   assert.equal(adapter.imAccount.password, "test previous");
   adapter.disconnect();
+});
+
+test("a saved password is tried first, then a rejected password is replaced after acceptance", async () => {
+  const prompts = [];
+  const {adapter,prefs,passwords} = setup({
+    requestPassword: message => { prompts.push(message); return "replacement"; },
+    signIn: password => {
+      if (password === "rejected") throw Object.assign(new Error("Fault"), {code: "auth"});
+    },
+  });
+  adapter.imAccount.password = "rejected";
+  adapter.connect();
+  await tick();
+  assert.deepEqual(passwords, ["rejected", "replacement"]);
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /rejected your sign-in/);
+  assert.equal(adapter.imAccount.password, "replacement");
+  assert.equal(prefs.get("credentialOrigin"), "https://example.invalid");
+  adapter.disconnect();
+  adapter.connect();
+  await tick();
+  assert.deepEqual(passwords, ["rejected", "replacement", "replacement"]);
+  assert.equal(prompts.length, 1);
+  adapter.disconnect();
+});
+
+test("changing the sign-in origin asks for that origin's password", async () => {
+  const {adapter,prefs,passwords} = setup({requestPassword: (message, remember) => {
+    assert.match(message, /https:\/\/example\.invalid/);
+    remember.value = false;
+    return "other service password";
+  }});
+  prefs.set("credentialOrigin", "https://old.example.invalid");
+  adapter.imAccount.password = "old service password";
+  adapter.connect();
+  await tick();
+  assert.deepEqual(passwords, ["other service password"]);
+  assert.equal(adapter.imAccount.password, "old service password");
+  adapter.disconnect();
+});
+
+test("cancelling the replacement prompt leaves the account disconnected after one rejection", async () => {
+  const {adapter,prefs,passwords} = setup({
+    requestPassword: () => null,
+    signIn: () => { throw Object.assign(new Error("Authentication failed"), {code: 911}); },
+  });
+  adapter.imAccount.password = "rejected";
+  adapter.connect();
+  await tick();
+  assert.deepEqual(passwords, ["rejected"]);
+  assert.equal(adapter.session, null);
+  assert.equal(adapter.imAccount.connectionErrorReason, 4);
+  assert.equal(prefs.get("credentialOrigin"), "");
 });
 
 test("a rejected storage write still advertises the local picture without recording a baseline", async () => {

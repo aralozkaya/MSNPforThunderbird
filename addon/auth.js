@@ -2,11 +2,14 @@
 
 globalThis.MsnpSoap = (() => {
   const envelope = "http://schemas.xmlsoap.org/soap/envelope/";
+  const envelope12 = "http://www.w3.org/2003/05/soap-envelope";
   const escape = value => String(value).replace(/[&<>"']/g, character =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;" })[character]);
   const all = (node, tag) => Array.from(node.getElementsByTagNameNS("*", tag));
   const first = (node, tag) => node.getElementsByTagNameNS("*", tag)[0];
   const text = (node, tag) => first(node, tag)?.textContent.trim() ?? "";
+  const child = (node, tag, namespace = node?.namespaceURI) => Array.from(node?.children ?? []).find(element =>
+    element.localName === tag && (element.namespaceURI === namespace || !element.namespaceURI));
 
   function endpoint(value, defaultPath) {
     let url;
@@ -24,7 +27,7 @@ globalThis.MsnpSoap = (() => {
     return url;
   }
 
-  async function post(url, action, body, signal) {
+  async function post(url, action, body, signal, checkReply) {
     const controller = new AbortController();
     const abort = () => controller.abort();
     if (signal?.aborted) {
@@ -42,7 +45,7 @@ globalThis.MsnpSoap = (() => {
         credentials: "omit", cache: "no-store", redirect: "error", referrerPolicy: "no-referrer",
         body, signal: controller.signal,
       });
-      if (!response.ok && !/xml/i.test(response.headers.get("content-type") || "")) throw httpError();
+      if (!checkReply && !response.ok && !/xml/i.test(response.headers.get("content-type") || "")) throw httpError();
       const reader = response.body.getReader();
       const decoder = new TextDecoder("utf-8", { fatal: true });
       let length = 0;
@@ -65,15 +68,14 @@ globalThis.MsnpSoap = (() => {
       }
       const doc = new DOMParser().parseFromString(xml, "application/xml");
       const root = doc.documentElement;
-      if (root.namespaceURI !== envelope || root.localName !== "Envelope") {
+      if (![envelope, envelope12].includes(root.namespaceURI) || root.localName !== "Envelope") {
         throw response.ok ? new Error() : httpError();
       }
-      const soapBody = Array.from(root.children).find(child =>
-        child.namespaceURI === envelope && child.localName === "Body");
-      const fault = soapBody && first(soapBody, "Fault");
-      if (fault && /(?:^|:)FailedAuthentication$/.test(text(fault, "faultcode"))) {
-        throw Object.assign(new Error("The Messenger service rejected the sign-in credentials."), { code: "auth" });
-      }
+      const soapBody = Array.from(root.children).find(element =>
+        element.localName === "Body" && element.namespaceURI === root.namespaceURI);
+      // CrossTalk can return the Passport fault directly under Envelope.
+      const fault = child(soapBody, "Fault") || child(root, "Fault");
+      checkReply?.(root, fault);
       if (!response.ok) throw httpError();
       if (!soapBody || fault) {
         throw new Error();
@@ -95,12 +97,13 @@ globalThis.MsnpSoap = (() => {
       signal?.removeEventListener("abort", abort);
     }
   }
-  return { all, first, text, escape, post, endpoint, envelope };
+  return { all, first, text, child, escape, post, endpoint, envelope };
 })();
 
 globalThis.MsnpAuth = (() => {
-  const { all, text, escape, endpoint, post, envelope } = globalThis.MsnpSoap;
+  const { all, text, child, escape, endpoint, post, envelope } = globalThis.MsnpSoap;
   const realm = "messengerclear.live.com";
+  const passportFault = "http://schemas.microsoft.com/Passport/SoapServices/SOAPFault";
   const trust = "http://schemas.xmlsoap.org/ws/2004/04/trust";
   const rst = "http://schemas.xmlsoap.org/ws/2004/04/security/trust";
   const bytes = value => new TextEncoder().encode(value);
@@ -245,14 +248,29 @@ globalThis.MsnpAuth = (() => {
       .forEach((value, i) => view.setUint32(4 * i, value, true));
     return btoa(String.fromCharCode(...concat(header, iv, hash, cipher)));
   }
+  const credentialError = () => Object.assign(new Error("The Messenger service rejected the sign-in credentials."), { code: "auth" });
+  const badCredentials = value => /^(?:0x)?80048821$/i.test(value.trim());
+
+  function isCredentialFault(fault) {
+    if (!fault) return false;
+    const codes = [text(fault, "faultcode"), ...all(fault, "Subcode").map(subcode => text(subcode, "Value"))];
+    return codes.some(code => /(?:^|:)FailedAuthentication$/.test(code)) ||
+      Array.from(fault.getElementsByTagNameNS(passportFault, "value")).some(value => badCredentials(value.textContent));
+  }
+
+  function checkSignInReply(root, fault) {
+    const header = child(root, "Header");
+    const status = header?.getElementsByTagNameNS(passportFault, "reqstatus")[0];
+    if (isCredentialFault(fault) || (status && badCredentials(status.textContent))) throw credentialError();
+  }
+
   async function authenticate({ url, username, password, policy, nonce, signal }) {
     let body;
     try {
-      body = await post(endpoint(url, "/RST.srf"), rst + "/RST/Issue", request(username, password, policy), signal);
+      body = await post(endpoint(url, "/RST.srf"), rst + "/RST/Issue", request(username, password, policy), signal,
+        checkSignInReply);
     } catch (error) {
-      if (error.status === 401 || error.status === 403) {
-        throw Object.assign(new Error("The Messenger service rejected the sign-in credentials."), { code: "auth" });
-      }
+      if (error.status === 401) throw credentialError();
       throw error;
     }
     const tokens = Object.create(null);
@@ -268,6 +286,7 @@ globalThis.MsnpAuth = (() => {
       }
     }
     if (!secret || !tokens[realm] || !tokens["contacts.msn.com"] || /\s/.test(tokens[realm])) {
+      if (all(body, "Fault").some(isCredentialFault)) throw credentialError();
       throw new Error("The Messenger service did not issue the required sign-in tickets.");
     }
     return {
