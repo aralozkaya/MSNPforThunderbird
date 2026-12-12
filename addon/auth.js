@@ -75,7 +75,7 @@ globalThis.MsnpSoap = (() => {
         element.localName === "Body" && element.namespaceURI === root.namespaceURI);
       // CrossTalk can return the Passport fault directly under Envelope.
       const fault = child(soapBody, "Fault") || child(root, "Fault");
-      checkReply?.(root, fault);
+      checkReply?.(root, fault, response.ok ? null : soapBody);
       if (!response.ok) throw httpError();
       if (!soapBody || fault || (!checkReply && first(soapBody, "Fault"))) {
         throw new Error();
@@ -258,10 +258,11 @@ globalThis.MsnpAuth = (() => {
       Array.from(fault.getElementsByTagNameNS(passportFault, "value")).some(value => badCredentials(value.textContent));
   }
 
-  function checkSignInReply(root, fault) {
+  function checkSignInReply(root, fault, failedBody) {
     const header = child(root, "Header");
     const status = header?.getElementsByTagNameNS(passportFault, "reqstatus")[0];
-    if (isCredentialFault(fault) || (status && badCredentials(status.textContent))) throw credentialError();
+    if (isCredentialFault(fault) || (status && badCredentials(status.textContent)) ||
+        (failedBody && all(failedBody, "Fault").some(isCredentialFault))) throw credentialError();
   }
 
   async function authenticate({ url, username, password, policy, nonce, signal }) {

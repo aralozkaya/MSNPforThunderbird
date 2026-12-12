@@ -52,7 +52,7 @@ globalThis.MsnpAccount = (() => {
       }
       if (nativeLogin && !password) {
         const entry = { value: "" };
-        const remember = { value: true };
+        const remember = { value: false };
         const message = "Enter the Messenger password for " + this.name + " at " + authOrigin + ".";
         if (!Services.prompt.promptPassword(null, "Messenger sign-in", retryingAuth ? rejectedPassword + "\n\n" + message : message,
           entry, "Save password", remember) || !entry.value) {
@@ -118,7 +118,7 @@ globalThis.MsnpAccount = (() => {
         }
       }, error => {
         if (this.session !== session) return;
-        const rejected = !authenticated && (error?.code === "auth" || error?.code === 911);
+        const rejected = !authenticated && error?.code === "auth";
         if (rejected && nativeLogin) {
           this.reconnectPassword = null;
           if (saved || (cached && this.pendingPasswordSave === cached)) {
@@ -204,7 +204,7 @@ globalThis.MsnpAccount = (() => {
       }
     },
     failed(error, rejected = false) {
-      this.finish(rejected ? Ci.prplIAccount.ERROR_AUTHENTICATION_FAILED : error?.code === "remote-signout"
+      this.finish(rejected || error?.code === 911 ? Ci.prplIAccount.ERROR_AUTHENTICATION_FAILED : error?.code === "remote-signout"
         ? Ci.prplIAccount.ERROR_OTHER_ERROR : Ci.prplIAccount.ERROR_NETWORK_ERROR,
         rejected ? rejectedPassword : error?.message || "Messenger connection failed.");
     },

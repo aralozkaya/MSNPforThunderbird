@@ -147,6 +147,7 @@ TEST = r"""
   check(calls === previous, "Sent a ticket over HTTP");
   const fault = '<s:Fault><faultcode>wsse:FailedAuthentication</faultcode>'
     + '<faultstring>untrusted diagnostic</faultstring></s:Fault>';
+  const nestedFault = template('<RequestSecurityTokenResponse>' + fault + '</RequestSecurityTokenResponse>');
   const passport = 'http://schemas.microsoft.com/Passport/SoapServices/SOAPFault';
   const azul = '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">'
     + '<s:Header><psf:pp xmlns:psf="' + passport + '"><psf:authstate>0x80048800</psf:authstate>'
@@ -157,7 +158,7 @@ TEST = r"""
   const options = {url: "https://auth.invalid", username: "user", password: "fake", policy: "MBI", nonce};
   for (const [httpStatus, reply, code] of [
     [200, azul, "auth"], [500, template(fault), "auth"], [200, fault12, "auth"],
-    [200, template('<RequestSecurityTokenResponse>' + fault + '</RequestSecurityTokenResponse>'), "auth"],
+    [200, nestedFault, "auth"], [500, nestedFault, "auth"],
     [401, 'Unauthorized', "auth"], [403, 'Forbidden', "SOAP_HTTP"],
     [500, template('<s:Fault><faultcode>s:Server</faultcode><faultstring>untrusted diagnostic</faultstring></s:Fault>'), "SOAP_HTTP"],
   ]) {

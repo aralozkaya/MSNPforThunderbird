@@ -119,7 +119,10 @@ globalThis.MsnpSession = (() => {
         onState?.("Signing in");
         const tokens = await MsnpAuth.authenticate({ ...challenge, url: endpoints.authUrl,
           username: this.username, password, signal: this.signal });
-        const reply = await this.ns.request("USR", ["SSO", "S", tokens.ticket, tokens.proof, this.device]);
+        const reply = await this.ns.request("USR", ["SSO", "S", tokens.ticket, tokens.proof, this.device]).catch(error => {
+          if (error?.code === 911) error.code = "auth";
+          throw error;
+        });
         if (reply.args[1] !== "OK") throw new Error("Messenger sign-in was rejected.");
         this.options.onAuthenticated?.();
         if (endpoints.storageUrl && tokens.tokens?.["storage.live.com"]) {

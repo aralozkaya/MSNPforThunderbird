@@ -245,7 +245,7 @@ test("a service without roaming storage still advertises the native profile pict
 test("an unsaved replacement password is reused for a reconnect to the same origin", async () => {
   let prompts = 0;
   const {adapter,prefs,passwords} = setup({
-    requestPassword(message, remember) { prompts++; remember.value = false; return "test replacement"; },
+    requestPassword(message, remember) { prompts++; assert.equal(remember.value, false); return "test replacement"; },
   });
   prefs.set("credentialOrigin", "");
   adapter.imAccount.password = "test previous";
@@ -264,7 +264,7 @@ test("an unsaved replacement password is reused for a reconnect to the same orig
 test("a saved password is tried first, then a rejected password is replaced after acceptance", async () => {
   const prompts = [];
   const {adapter,prefs,passwords} = setup({
-    requestPassword: message => { prompts.push(message); return "replacement"; },
+    requestPassword(message, remember) { prompts.push(message); remember.value = true; return "replacement"; },
     signIn: password => {
       if (password === "rejected") throw Object.assign(new Error("Fault"), {code: "auth"});
     },
@@ -303,7 +303,7 @@ test("changing the sign-in origin asks for that origin's password", async () => 
 test("cancelling the replacement prompt leaves the account disconnected after one rejection", async () => {
   const {adapter,prefs,passwords} = setup({
     requestPassword: () => null,
-    signIn: () => { throw Object.assign(new Error("Authentication failed"), {code: 911}); },
+    signIn: () => { throw Object.assign(new Error("Authentication failed"), {code: "auth"}); },
   });
   adapter.imAccount.password = "rejected";
   adapter.connect();
@@ -312,6 +312,26 @@ test("cancelling the replacement prompt leaves the account disconnected after on
   assert.equal(adapter.session, null);
   assert.equal(adapter.imAccount.connectionErrorReason, 4);
   assert.equal(prefs.get("credentialOrigin"), "");
+});
+
+test("a notification negotiation failure leaves the saved password available for another connection", async () => {
+  let needsRetry = true;
+  const {adapter,prefs,passwords} = setup({signIn: () => {
+    if (needsRetry) throw Object.assign(new Error("MSNP server returned error 911."), {code: 911});
+  }});
+  adapter.imAccount.password = "saved password";
+  adapter.connect();
+  await tick();
+  assert.deepEqual(passwords, ["saved password"]);
+  assert.equal(adapter.session, null);
+  assert.equal(adapter.imAccount.connectionErrorReason, 4);
+  assert.equal(prefs.get("credentialOrigin"), "https://example.invalid");
+  needsRetry = false;
+  adapter.connect();
+  await tick();
+  assert.deepEqual(passwords, ["saved password", "saved password"]);
+  assert.equal(adapter.connected, true);
+  adapter.disconnect();
 });
 
 test("a rejected storage write still advertises the local picture without recording a baseline", async () => {
