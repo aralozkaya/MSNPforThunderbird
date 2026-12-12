@@ -9,6 +9,7 @@ this.msnp18 = class extends ExtensionCommon.ExtensionAPI {
         "TextDecoder", "URL", "atob", "btoa", "AbortController"],
     });
     Object.assign(scope, { Services, Cc, Ci, Cr, Cu, IOUtils, PathUtils }, ChromeUtils.importESModule("resource://gre/modules/Timer.sys.mjs"));
+    scope.msnpProtocolIcons = this.extension.baseURI.resolve("protocol-icons/");
     const resources = Services.io.getProtocolHandler("resource").QueryInterface(Ci.nsIResProtocolHandler);
     resources.setSubstitution("msnp18-client", this.extension.rootURI);
     try {

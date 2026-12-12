@@ -177,3 +177,25 @@ All 21 Node tests, the full XPI build, and actionlint passed. Added regressions 
 ## CodeRabbit review, fourth pass
 
 CodeRabbit approved the third pass and identified two other file-offer edge cases in its architecture review. Accept now carries the offer token from the displayed menu entry through the save dialog. An incoming BYE with a different session ID cannot close the current file transfer.
+
+## 0.6.3 Messenger sign-in and protocol icon
+
+The native wizard now associates the password it saves in Thunderbird's Login Manager with the selected HTTPS sign-in origin. Existing accounts with a saved password and no recorded origin ask once before associating the password with the configured service. Reconnects reuse that credential. If sign-in rejects it, the adapter asks for a replacement. Selecting Save password saves it after the notification server accepts it. Changing the sign-in origin requires a credential for the new origin. Address book, storage, and offline messaging continue to use service tickets.
+
+A CrossTalk Azul request with a synthetic invalid identity returned HTTP 200 with `FailedAuthentication` directly under the SOAP envelope. The parser recognizes that layout and standard SOAP faults. The adjacent Msngr client confirms the HTTP 401 and notification-server `911` rejection paths. Transport and generic SOAP failures retain their own errors.
+
+The protocol uses 16, 32, and 48 pixel PNGs rendered from the adjacent Msngr launcher foreground at revision `c9d0a035f5c9668b6a13775419c27cc9a58abc8f`. The shared source allowlist includes them in `.build/msnp-for-thunderbird-0.6.3-lite.xpi` and `.build/msnp-for-thunderbird-0.6.3-ruffle.xpi`.
+
+All 24 Node tests and the synthetic SOAP checks on Thunderbird 162.0 and 153.9.0 ESR passed. Both channels loaded the icon and reused the wizard password with Connect now and during automatic sign-in after cold restart, for both builds. The initial upgrade check confirmed that a disposable 0.6.2 beta profile's wizard password remained available after upgrade. Restart Thunderbird after updating.
+
+### PR #2 review
+
+Preserved rejection of SOAP faults nested in address book responses while allowing Passport to return faults for individual token requests. This prevents a partial address book from replacing the local roster. The synthetic SOAP suite and the `.build/msnp-sign-in-review.xpi` startup checks passed on both Thunderbird channels.
+
+The first CodeRabbit review found that HTTP 500 could hide a nested credential fault, a negotiation-stage `911` could invalidate a saved password before Passport saw it, and the replacement prompt opted users into saving. Nested credential faults now trigger password recovery on HTTP 500. Only `911` during proof submission triggers replacement. The Save password checkbox starts unchecked.
+
+All 27 Node tests and the synthetic SOAP checks passed. The rebuilt 0.6.3 Ruffle XPI on Thunderbird 162.0 and Lite XPI on 153.9.0 ESR passed the native wizard and automatic sign-in after restart.
+
+CodeRabbit approved `9012a3b` and raised two advisory credential findings. Legacy passwords without an origin now require explicit confirmation before their first use, with an option to enter a different password. If a reconnect rejects the same cached password whose save finished in flight, the adapter clears its binding and asks for a replacement. A different bound password stays eligible.
+
+All 30 Node tests and the synthetic SOAP checks passed. The rebuilt 0.6.3 XPIs passed native setup and restart on both channels. In disposable monthly and ESR profiles, the native legacy prompt withheld the saved credential until confirmation and automatic sign-in reused it after restarting. The next step is CodeRabbit's review of these fixes.

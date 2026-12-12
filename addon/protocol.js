@@ -24,6 +24,22 @@ globalThis.MsnpProvider = (() => {
     if (subject?.protocol?.id === "prpl-msnp18") subject.prplAccount?.wrappedJSObject?.refreshDisplayName();
   }
 
+  function bindWizardCredential(win) {
+    const wizard = win.accountWizard;
+    if (wizard?.proto?.id !== proto.id) return;
+    const origin = MsnpSettings.authOrigin(win.document.getElementById(proto.id + "-authUrl").value);
+    // Thunderbird creates the account before it saves the wizard's advanced settings.
+    const bind = account => {
+      if (account.protocol.id === proto.id && account.name === wizard.username) {
+        clearTimeout(timeout);
+        Services.obs.removeObserver(bind, "account-added");
+        account.prplAccount.wrappedJSObject.prefs.setStringPref("credentialOrigin", origin);
+      }
+    };
+    Services.obs.addObserver(bind, "account-added");
+    const timeout = setTimeout(() => Services.obs.removeObserver(bind, "account-added"), 0);
+  }
+
   function onAccountDocument(doc) {
     doc = doc.document;
     if (!doc?.documentURI.endsWith("/am-im.xhtml") || !doc.documentURI.startsWith("chrome://")) return;
@@ -44,6 +60,7 @@ globalThis.MsnpProvider = (() => {
     __proto__: GenericProtocolPrototype,
     name: "Windows Live Messenger (MSNP18)",
     normalizedName: "msnp18",
+    iconBaseURI: msnpProtocolIcons,
     usernameEmptyText: "Messenger email address",
     passwordOptional: true,
     options: MsnpSettings.options,
@@ -64,11 +81,14 @@ globalThis.MsnpProvider = (() => {
           onLoadWindow(win) {
             const doc = win.document;
             const hint = () => win.queueMicrotask(() => MsnpSettings.wizardHint(doc));
+            const bind = () => bindWizardCredential(win);
             doc.addEventListener("command", MsnpSettings.selectPreset);
             doc.addEventListener("pageshow", hint, true);
+            doc.addEventListener("wizardfinish", bind, true);
             observedWizards.set(win, () => {
               doc.removeEventListener("command", MsnpSettings.selectPreset);
               doc.removeEventListener("pageshow", hint, true);
+              doc.removeEventListener("wizardfinish", bind, true);
               doc.getElementById("msnp-alias-hint")?.remove();
             });
           },

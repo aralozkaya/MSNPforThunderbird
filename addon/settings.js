@@ -38,6 +38,11 @@ globalThis.MsnpSettings = (() => {
     options[key] = { label, default: presets.crosstalk[key] };
   }
 
+  function authOrigin(value) {
+    try { return MsnpSoap.endpoint(value.trim(), "/RST.srf").origin; }
+    catch { return ""; }
+  }
+
   function read(account) {
     const config = { port: account.getInt("port"), tls: account.getBool("tls") };
     for (const key of Object.keys(fields)) {
@@ -53,7 +58,7 @@ globalThis.MsnpSettings = (() => {
       if (["rsiUrl", "storageUrl"].includes(key) && !config[key]) continue;
       let url;
       try { url = new URL(config[key]); } catch {}
-      if (url?.protocol !== "https:" || url.username || url.password) {
+      if (url?.protocol !== "https:" || url.username || url.password || (key === "authUrl" && url.hash)) {
         throw new Error("Enter a valid HTTPS address for " + fields[key] + ".");
       }
     }
@@ -164,5 +169,5 @@ globalThis.MsnpSettings = (() => {
     };
   }
 
-  return { options, read, selectPreset, wizardHint, attachEditor };
+  return { options, read, authOrigin, selectPreset, wizardHint, attachEditor };
 })();

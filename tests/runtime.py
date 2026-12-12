@@ -3,6 +3,7 @@
 import argparse
 import base64
 import json
+import socket
 import tempfile
 from pathlib import Path
 
@@ -46,11 +47,14 @@ if __name__ == "__main__":
     if args.peer and not args.live_env:
         parser.error("--peer requires --live-env")
     binary = args.binary.resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix="msnp-runtime-") as work:
+    with tempfile.TemporaryDirectory(prefix="msnp-runtime-") as work, socket.socket() as notification:
+        # Hold synthetic notification connections open so start-up sign-in can be inspected.
+        notification.bind(("127.0.0.1", 0))
+        notification.listen()
         profile = Path(work)
         with launch(binary, profile) as client:
             print(execute(client, "install", str(args.xpi.resolve(strict=True))), flush=True)
-            print(execute(client, "wizard"), flush=True)
+            print(execute(client, "wizard", notification.getsockname()[1]), flush=True)
             fixture = base64.b64encode(args.wink_fixture.read_bytes()).decode() if args.wink_fixture else None
             if args.default_winks or fixture:
                 client.send("WebDriver:SetTimeouts", {"script": 180000})
@@ -68,5 +72,6 @@ if __name__ == "__main__":
                     fields = ("sent", "emoticonRequested") if args.peer_media else ("sent", "reply", "nudge", "fileAccepted")
                     if not all(result.get(field) for field in fields):
                         raise SystemExit(1)
+            execute(client, "enable-autologin")
         with launch(binary, profile) as client:
             print(execute(client, "restore"), flush=True)
