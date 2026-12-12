@@ -110,6 +110,9 @@ globalThis.MsnpAccount = (() => {
           for (const email of this.buddies.keys()) {
             if (!forward.has(email)) this.updateContact({ email, removed: true, listMask: 0 });
           }
+          for (const conv of this.conversations.values()) {
+            if (conv.name.startsWith("circle:") && !conv.left) session.circles.refreshMembers(conv.name);
+          }
         },
         onContact: contact => { if (this.session === session) this.updateContact(contact); },
         onChat: (type, data) => { return this.session === session && MsnpConversations.handle(this, type, data); },
@@ -263,6 +266,7 @@ globalThis.MsnpAccount = (() => {
     },
     createConversation(name) {
       const key = this.normalize(name);
+      if (!key) throw new Error("Choose another Messenger user.");
       const isCircle = this.session?.circles?.has(key) || this.contacts.get(key)?.networkId === 9;
       return MsnpConversations.get(this, isCircle ? "circle:" + key : key, isCircle);
     },
@@ -342,6 +346,10 @@ globalThis.MsnpAccount = (() => {
       const previous = this.contacts.get(key);
       const contact = { ...previous, ...update };
       this.contacts.set(key, contact);
+      if (contact.networkId === 9) {
+        this.conversations.get("circle:" + key)?.syncCircle(contact);
+        MsnpChatControls.refresh();
+      }
       let buddy = this.buddies.get(key);
       const newBuddy = !buddy;
       if ((contact.listMask & 16) && !this.requests.has(key)) {
@@ -377,7 +385,7 @@ globalThis.MsnpAccount = (() => {
         IMServices.contacts.accountBuddyAdded(buddy);
       }
       if (update.avatarDescriptor === null && buddy.buddyIconFilename) buddy.buddyIconFilename = "";
-      buddy.serverAlias = contact.name || key;
+      buddy.serverAlias = (contact.name || key) + (contact.networkId === 9 ? " (Group)" : "");
       buddy.setStatus(statuses[contact.status] ?? status.STATUS_OFFLINE, contact.text || "");
       if (newBuddy || previous?.avatarDescriptor !== contact.avatarDescriptor || previous?.status === "FLN") {
         this.queueContactPicture(key, contact);

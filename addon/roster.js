@@ -6,6 +6,7 @@ globalThis.MsnpRoster = (() => {
   const emptyId = "00000000-0000-0000-0000-000000000000";
   const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
   const roleBits = new Map([["Forward", 1], ["Allow", 2], ["Block", 4], ["Reverse", 8], ["Pending", 16]]);
+  const circleRoles = new Map([["1", "owner"], ["2", "administrator"], ["3", "member"]]);
 
   async function call({ url, ticket, signal }, action, content, scenario = "Initial") {
     const addr = endpoint(url, "/abservice/abservice.asmx");
@@ -135,7 +136,7 @@ globalThis.MsnpRoster = (() => {
     ]);
     return parse(ab, sharing, options.username);
   }
-  async function fetchCircleMembers(options) {
+  async function fetchCircleMembers(options, includeInactive = false) {
     if (!uuid.test(options.guid)) {
       throw new Error("Invalid Messenger circle ID.");
     }
@@ -145,27 +146,48 @@ globalThis.MsnpRoster = (() => {
     if (!result) {
       throw new Error("The server returned an incomplete circle address book.");
     }
+    const addressBook = first(result, "Ab");
+    const returnedId = addressBook && text(addressBook, "abId");
+    if (returnedId && returnedId.toLowerCase() !== options.guid.toLowerCase()) {
+      throw new Error("The server returned a different Messenger address book.");
+    }
     const members = [];
     for (const item of all(result, "Contact")) {
       const info = first(item, "contactInfo");
       if (!info || text(item, "fDeleted") === "true") {
         continue;
       }
-      const relationship = all(info, "NetworkInfo").find(net => text(net, "RelationshipType") === "5");
-      if (!relationship) {
-        continue;
-      }
       const type = text(info, "contactType");
-      const state = text(relationship, "RelationshipState");
+      if (type !== "Live" && type !== "LivePending") continue;
+      const relationship = all(info, "NetworkInfo").find(net => text(net, "RelationshipType") === "5");
+      const state = relationship ? text(relationship, "RelationshipState") : "";
+      const accepted = type === "Live" && state === "3";
       const pending = type === "LivePending" && state === "2";
       const email = text(info, "passportName").toLowerCase();
-      if (!/^[^@\s<>]+@[^@\s<>]+$/.test(email) || !(pending || (type === "Live" && state === "3"))) {
+      if (!/^[^@\s<>;]+@[^@\s<>;]+$/.test(email) || !(accepted || pending || includeInactive)) {
         continue;
       }
-      members.push({ email, name: text(info, "displayName") || email, pending,
-        role: text(relationship, "RelationshipRole"), guid: text(item, "contactId") });
+      members.push({ email, name: text(info, "displayName") || email, accepted, pending,
+        role: relationship && circleRoles.get(text(relationship, "RelationshipRole")), guid: text(item, "contactId") });
     }
     return members;
+  }
+
+  async function inviteCircleMember(options, email, contactGuid) {
+    if (!uuid.test(options.guid)) throw new Error("Invalid Messenger circle ID.");
+    const handle = `<abHandle><ABId>${options.guid}</ABId><Puid>0</Puid><Cid>0</Cid></abHandle>`;
+    if (!uuid.test(contactGuid)) {
+      const created = await call(options, "CreateContact", `${handle}<contactHandle><Email>${escape(email)}</Email>
+        <Puid>0</Puid><Cid>0</Cid><CircleId>${emptyId}</CircleId></contactHandle>`, "CircleInvite");
+      contactGuid = text(created, "contactId");
+      if (text(created, "clientErrorData") || !uuid.test(contactGuid)) {
+        throw new Error("The Messenger service could not prepare this group invitation.");
+      }
+    }
+    const response = await call(options, "ManageWLConnection", `${handle}<contactId>${contactGuid}</contactId>
+      <connection>true</connection><presence>false</presence><action>1</action><relationshipType>5</relationshipType>
+      <relationshipRole>3</relationshipRole>`, "CircleInvite");
+    if (text(response, "clientErrorData")) throw new Error("The Messenger service rejected this group invitation.");
   }
   async function add(options) {
     const { email, name = email, accept = false } = options;
@@ -218,6 +240,6 @@ globalThis.MsnpRoster = (() => {
     await call(options, addMember ? "ABGroupContactAdd" : "ABGroupContactDelete",
       `<abId>${emptyId}</abId>` + (addMember ? group + member : member + group), "GroupSave");
   }
-  return { fetch: async options => (await fetchSnapshot(options)).contacts, fetchSnapshot, fetchCircleMembers,
+  return { fetch: async options => (await fetchSnapshot(options)).contacts, fetchSnapshot, fetchCircleMembers, inviteCircleMember,
     add, update, membership, createGroup, setGroupMember };
 })();

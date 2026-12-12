@@ -78,21 +78,22 @@ TEST = r"""
   delete crypto.getRandomValues;
   const opts = {url: "https://roster.invalid", ticket: tokens.contactsTicket, username: "own@example.invalid"};
   const guid = "aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb";
+  const circleGuid = "00000000-0000-0000-0009-123456789abc";
   mock = (url, action, doc) => {
     check(text(doc, "TicketToken") === "synthetic&AB", "Ticket failed XML round trip");
     if (action === "FindMembership") {
       check(url.endsWith("/abservice/SharingService.asmx"), "Missing sharing path");
       return result(action, '<FindMembershipResult><Services><Service><Membership><MemberRole>Block</MemberRole>'
         + '<Member><Type>Passport</Type><PassportName>peer@example.invalid</PassportName><MembershipId>Block/x</MembershipId>'
-        + '</Member><Member><Type>Circle</Type><CircleId>' + guid + '</CircleId></Member></Membership>'
+        + '</Member><Member><Type>Circle</Type><CircleId>' + circleGuid + '</CircleId></Member></Membership>'
         + '<Info><Handle><Type>Messenger</Type></Handle></Info></Service></Services></FindMembershipResult>');
     }
     check(url.endsWith("/abservice/abservice.asmx"), "Missing address-book path");
     return result(action, '<ABFindContactsPagedResult><Groups><Group><groupId>x</groupId><name>Friends</name></Group></Groups>'
       + '<Contact><contactId>' + guid + '</contactId><contactInfo><passportName>Peer@example.invalid</passportName>'
       + '<displayName>Peer &amp; Friend</displayName><groupIds><guid>x</guid></groupIds></contactInfo></Contact>'
-      + '<CircleResult><Circles><CircleInverseInfo><Content><Handle><Id>' + guid + '</Id></Handle>'
-      + '<Info><HostedDomain>example.invalid</HostedDomain><DisplayName>Study Group</DisplayName></Info></Content>'
+      + '<CircleResult><Circles><CircleInverseInfo><Content><Handle><Id>' + circleGuid + '</Id></Handle>'
+      + '<Info><HostedDomain>live.com</HostedDomain><DisplayName>Study Group</DisplayName></Info></Content>'
       + '<PersonalInfo><MembershipInfo><CirclePersonalMembership><Role>Member</Role><State>Accepted</State>'
       + '</CirclePersonalMembership></MembershipInfo></PersonalInfo><Deleted>false</Deleted></CircleInverseInfo>'
       + '</Circles><CircleTicket> signed </CircleTicket></CircleResult></ABFindContactsPagedResult>');
@@ -103,21 +104,53 @@ TEST = r"""
     && c.guid === guid && c.groups.join() === "Friends" && c.membershipIds.Block === "Block/x"
     && snapshot.circleTicket === " signed ", "Incorrect roster merge");
   const [circle] = snapshot.circles;
-  check(circle.email === guid + "@example.invalid" && circle.blocked && circle.role === "Member"
+  check(circle.email === circleGuid + "@live.com" && circle.blocked && circle.role === "Member"
     && circle.state === "Accepted" && circle.networkId === 9, "Incorrect circle identity or membership");
+  const circleOptions = {...opts, guid: circleGuid};
+  let returnedBook = circleGuid.toUpperCase();
   mock = (url, action, doc) => {
-    check(action === "ABFindContactsPaged" && text(doc, "ABId") === guid, "Missing requested circle ID");
-    function member(type, state) {
-      return '<Contact><contactInfo><contactType>' + type + '</contactType><passportName>peer@example.invalid</passportName>'
-        + '<NetworkInfoList><NetworkInfo><RelationshipType>5</RelationshipType><RelationshipState>' + state
-        + '</RelationshipState></NetworkInfo></NetworkInfoList></contactInfo></Contact>';
+    check(action === "ABFindContactsPaged" && text(doc, "ABId") === circleGuid, "Missing requested circle ID");
+    function member(email, type, state, role) {
+      const relationship = state ? '<NetworkInfoList><NetworkInfo><RelationshipType>5</RelationshipType><RelationshipState>'
+        + state + '</RelationshipState><RelationshipRole>' + role + '</RelationshipRole></NetworkInfo></NetworkInfoList>' : '';
+      return '<Contact><contactId>' + guid + '</contactId><contactInfo><contactType>' + type + '</contactType><passportName>'
+        + email + '@example.invalid</passportName>' + relationship + '</contactInfo></Contact>';
     }
-    return result(action, '<ABFindContactsPagedResult><Contacts>' + member("Live", "3")
-      + member("Live", "2") + member("LivePending","2") + '</Contacts></ABFindContactsPagedResult>');
+    return result(action, '<ABFindContactsPagedResult><Contacts>' + member("own", "Live", "3", "1")
+      + member("admin", "Live", "3", "2") + member("peer", "Live", "3", "3") + member("left", "Live", "2", "3")
+      + member("invited", "LivePending", "2", "3") + member("prepared", "LivePending", "", "")
+      + '</Contacts><Ab><abId>' + returnedBook + '</abId></Ab></ABFindContactsPagedResult>');
   };
-  const circleMembers = await MsnpRoster.fetchCircleMembers({...opts, guid});
-  check(circleMembers.length === 2 && !circleMembers[0].pending && circleMembers[1].pending, "Incorrect circle members");
+  const circleMembers = await MsnpRoster.fetchCircleMembers(circleOptions);
+  check(circleMembers.length === 4 && circleMembers.filter(member => member.accepted).map(member => member.role).join() ===
+    "owner,administrator,member" && circleMembers[3].pending, "Incorrect Circle members or roles");
+  const circleRecords = await MsnpRoster.fetchCircleMembers(circleOptions, true);
+  const prepared = circleRecords.find(member => member.email === "prepared@example.invalid");
+  check(prepared?.guid === guid && !prepared.accepted && !prepared.pending, "Lost a staged invitation contact ID");
+  returnedBook = "00000000-0000-0000-0000-000000000000";
+  const wrongBook = await MsnpRoster.fetchCircleMembers(circleOptions).catch(error => error);
+  check(wrongBook?.message?.includes("different Messenger address book"), "Accepted roles from a different address book");
   const actions = [];
+  mock = (url, action, doc) => {
+    actions.push(action);
+    check(url.endsWith("/abservice/abservice.asmx") && text(doc, "PartnerScenario") === "CircleInvite" &&
+      text(doc, "ABId") === circleGuid, "Invitation used the wrong address book or scenario");
+    if (action === "CreateContact") {
+      check(text(doc, "Email") === "new&guest@example.invalid", "Invitation address failed XML round trip");
+      return result(action, "<CreateContactResult><contactId>" + prepared.guid + "</contactId></CreateContactResult>");
+    }
+    check(action === "ManageWLConnection" && text(doc, "contactId") === prepared.guid && text(doc, "action") === "1" &&
+      text(doc, "relationshipType") === "5" && text(doc, "relationshipRole") === "3" &&
+      text(doc, "connection") === "true" && text(doc, "presence") === "false", "Wrong invitation relationship");
+    return result(action, "<ManageWLConnectionResult><clientErrorData/></ManageWLConnectionResult>");
+  };
+  await MsnpRoster.inviteCircleMember(circleOptions, "new&guest@example.invalid");
+  await MsnpRoster.inviteCircleMember(circleOptions, prepared.email, prepared.guid);
+  check(actions.join() === "CreateContact,ManageWLConnection,ManageWLConnection", "Prepared invitation was created twice");
+  mock = (url, action) => result(action, "<ManageWLConnectionResult><clientErrorData>fixture rejection</clientErrorData></ManageWLConnectionResult>");
+  const rejectedInvite = await MsnpRoster.inviteCircleMember(circleOptions, prepared.email, prepared.guid).catch(error => error);
+  check(rejectedInvite?.message.includes("rejected") && !rejectedInvite.message.includes("fixture rejection"), "Accepted a rejected invitation");
+  actions.length = 0;
   mock = (url, action, doc) => {
     actions.push(action);
     if (action === "ABContactAdd") return result(action, "<ABContactAddResult><guid>" + guid + "</guid></ABContactAddResult>");

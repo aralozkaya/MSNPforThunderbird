@@ -10,7 +10,7 @@ from pathlib import Path
 from lifecycle import launch
 
 
-SCRIPT = """
+SCRIPT = r"""
 const [sources, port, done] = arguments;
 (async () => {
   const client = Cu.Sandbox(Services.scriptSecurityManager.getSystemPrincipal(), {
@@ -22,15 +22,26 @@ const [sources, port, done] = arguments;
     if (nonce !== "nonce") throw new Error("Wrong challenge");
     return {ticket: "test-ticket", proof: "test-proof", contactsTicket: "roster"};
   }};
-  const circle = "00000000-0000-0000-0009-123456789012@example.invalid";
-  client.MsnpRoster = {fetchSnapshot: async () => ({
-    contacts: [{email:"peer@example.invalid",listMask:3,networkId:1},
-      {email:"blocked@example.invalid",listMask:5,networkId:1}],
-    circles: [{email:circle,networkId:9,state:"Accepted",name:"Test circle"}],
-    circleTicket:"test circle",ownerName:"Test",
-  })};
+  const circle = "00000000-0000-0000-0009-123456789012@live.com";
+  const guid = circle.split("@")[0];
+  let ownRole = "owner";
+  const invitations = [];
+  client.MsnpRoster = {
+    fetchCircleMembers: async () => [
+      {email:"local@example.invalid", accepted:true, role:ownRole},
+      {email:"offline-member@example.invalid", accepted:true, role:"administrator"},
+      {email:"invited@example.invalid", pending:true, role:"member"},
+    ],
+    inviteCircleMember: async ({guid: id}, email) => invitations.push([id, email]),
+    fetchSnapshot: async () => ({
+      contacts: [{email:"peer@example.invalid",listMask:3,networkId:1},
+        {email:"blocked@example.invalid",listMask:5,networkId:1}],
+      circles: [{email:circle,guid,networkId:9,state:"Accepted",name:"Test circle"}],
+      circleTicket:"test circle",ownerName:"Test",
+    }),
+  };
   client.MsnpChats = class {close() {} receive() {}};
-  let peer, blocked, session, groupText;
+  let peer, blocked, group, session, groupText;
   let ended;
   const signout = new Promise(resolve => { ended = resolve; });
   try {
@@ -40,6 +51,7 @@ const [sources, port, done] = arguments;
       onContact: contact => {
         if (contact.email === "peer@example.invalid") peer = contact;
         if (contact.email === "blocked@example.invalid") blocked = contact;
+        if (contact.email === circle) group = contact;
       },
       onChat: (kind, data) => {if (kind === "message") groupText = data.text;},
       onError: err => ended(err.code),
@@ -51,7 +63,58 @@ const [sources, port, done] = arguments;
     }
     if (blocked.status !== "FLN") throw new Error("Blocked contact marked online.");
     if (groupText !== "Test 📨") throw new Error("Missing Circle message.");
+    await session.circles.refreshMembers(circle);
+    if (group.status !== "NLN" || !group.canNudge || !group.participants.includes(peer.email) ||
+        !group.participants.includes("offline-member@example.invalid") || group.participants.includes("invited@example.invalid")) {
+      throw new Error("Circle availability, capability, or accepted membership missing.");
+    }
+    if (!group.canInvite || group.memberRoles.get("local@example.invalid") !== "owner" ||
+        group.memberRoles.get("offline-member@example.invalid") !== "administrator" ||
+        group.memberRoles.has("invited@example.invalid") || group.memberRoles.has(peer.email)) {
+      throw new Error("Wrong Circle roles or permissions.");
+    }
+    ownRole = "member";
+    let denied = false;
+    try { await session.circles.invite(circle, "new@example.invalid"); }
+    catch (error) { denied = error.message.includes("owners and administrators"); }
+    if (!denied || group.canInvite || invitations.length) throw new Error("Invitation used a stale owner role.");
+    ownRole = "administrator";
+    if (await session.circles.invite(circle, "invited@example.invalid")) throw new Error("A pending invitation was sent twice.");
+    if (!await session.circles.invite(circle, " New@example.invalid ") || !group.canInvite ||
+        JSON.stringify(invitations) !== JSON.stringify([[guid, "new@example.invalid"]])) {
+      throw new Error("Administrator could not invite a member.");
+    }
     session.circles.sendText(circle, "Reply 📨");
+    const routed = "1:peer@example.invalid;via=9:" + circle;
+    const encoded = value => new TextEncoder().encode(value);
+    session.receive({command:"UBX", args:[routed], payload:encoded("<Data><EndpointData><Capabilities>512:0</Capabilities></EndpointData></Data>")});
+    if (group.canNudge || group.status !== "NLN") throw new Error("Incompatible endpoint allowed a nudge.");
+    let refusedNudge = false;
+    try { session.circles.sendNudge(circle); } catch { refusedNudge = true; }
+    if (!refusedNudge) throw new Error("Unsupported nudge written to the notification connection.");
+    session.receive({command:"FLN", args:[routed]});
+    if (group.status !== "FLN" || peer.status !== "AWY") throw new Error("Circle and direct presence were not isolated.");
+    let refusedText = false;
+    try { session.circles.sendText(circle, "Unavailable"); } catch { refusedText = true; }
+    if (!refusedText) throw new Error("A self-only Circle accepted a send.");
+    session.receive({command:"NLN", args:["IDL", "1:member-only@example.invalid;via=9:" + circle, "Member", "2684354592:0", "0"]});
+    if (group.status !== "NLN" || session.contacts.has("member-only@example.invalid")) {
+      throw new Error("Circle-only presence leaked into the contact list.");
+    }
+    session.receive({command:"NFY", args:["DEL"], payload:encoded(
+      "Routing: 1.0\r\nTo: 1:local@example.invalid\r\nFrom: 9:" + circle + "\r\n\r\nReliability: 1.0\r\nStream: 0\r\n\r\n" +
+      "Notification: 1.0\r\nNotifNum: 2\r\nUri: /circle/roster(IM)/user(1:member-only@example.invalid)\r\n" +
+      "NotifType: Partial\r\nContent-Type: application/circles+xml\r\nContent-Length: 0\r\n\r\n")});
+    if (group.status !== "FLN" || group.participants.includes("member-only@example.invalid")) {
+      throw new Error("Circle departure left a stale participant online.");
+    }
+    session.receive({command:"NFY", args:["DEL"], payload:encoded(
+      "Routing: 1.0\r\nFrom: 9:" + circle + "\r\n\r\nReliability: 1.0\r\n\r\nNotification: 1.0\r\nUri: /circle\r\n\r\n")});
+    if (session.circles.has(circle) || !group.removed || group.listMask) throw new Error("Circle deletion stayed visible.");
+    await session.refreshContacts();
+    if (!session.circles.has(circle) || group.removed || !(group.listMask & 1)) {
+      throw new Error("A restored Circle still looked removed to the buddy list.");
+    }
     const remote = "12345678-1234-5678-1234-567800000002";
     if (session.devices.get(remote) !== "Laptop") throw new Error("Remote endpoint missing.");
     for (const id of [session.device, "not-a-device", "12345678-1234-5678-1234-567800000001"]) {
@@ -104,7 +167,16 @@ class Peer(socketserver.StreamRequestHandler):
                 elif command == "ADL":
                     assert b'l="3"' in body
                     if b't="9"' in body:
-                        data = ("Routing: 1.0\r\nTo: 9:00000000-0000-0000-0009-123456789012@example.invalid\r\n"
+                        circle = "00000000-0000-0000-0009-123456789012@live.com"
+                        roster_xml = ("<circle><roster><id>IM</id><user><id>1:local@example.invalid</id></user>"
+                                      "<user><id>1:peer@example.invalid</id></user></roster></circle>")
+                        roster = (f"Routing: 1.0\r\nTo: 1:local@example.invalid\r\nFrom: 9:{circle}\r\n\r\n"
+                                  "Reliability: 1.0\r\nStream: 0\r\n\r\nPublication: 1.0\r\nUri: /circle\r\n"
+                                  "NotifType: Partial\r\nContent-Type: application/circles+xml\r\n"
+                                  f"Content-Length: {len(roster_xml)}\r\n\r\n{roster_xml}").encode()
+                        self.wfile.write(f"NFY PUT {len(roster)}\r\n".encode() + roster)
+                        self.wfile.write(f"ILN {tx} BSY 1:peer@example.invalid;via=9:{circle} 1 Peer 2684354592:0 0\r\n".encode())
+                        data = (f"Routing: 1.0\r\nTo: 9:{circle}\r\n"
                                 "From: 1:peer@example.invalid\r\n\r\nReliability: 1.0\r\n\r\nMessaging: 1.0\r\n"
                                 "Message-Type: Text\r\nContent-Length: 9\r\n\r\nTest 📨").encode()
                         self.wfile.write(f"SDG 0 {len(data)}\r\n".encode() + data)
