@@ -11,7 +11,7 @@ const owner = "owner@example.invalid";
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
 function setup({requestObject, supportStorage = false, conflictAnswer, rejectStorageWrite = false,
-                rejectPresence = false, requestPassword, signIn} = {}) {
+                rejectPresence = false, requestPassword, confirmLegacy, signIn, lookupLogins} = {}) {
   const authUrl = "https://example.invalid";
   const flags = {
     STATUS_AVAILABLE: 7, STATUS_UNAVAILABLE: 6, STATUS_AWAY: 5, STATUS_IDLE: 4, STATUS_OFFLINE: 1, STATUS_INVISIBLE: 2,
@@ -19,7 +19,7 @@ function setup({requestObject, supportStorage = false, conflictAnswer, rejectSto
   const calls = [];
   const passwords = [];
   const intervals = new Map();
-  const prefs = new Map();
+  const prefs = new Map([["credentialOrigin", authUrl]]);
   const picture = new Uint8Array([1, 2, 3]);
   let remote = null;
   const nsIFileURL = {};
@@ -53,7 +53,6 @@ function setup({requestObject, supportStorage = false, conflictAnswer, rejectSto
           };
         },
         getBool: key => prefs.get(key) ?? key === "syncPicture",
-        getString: () => authUrl,
         reportConnecting() { this.connecting = true; },
         reportConnected() { this.connecting = false; this.connected = true; },
         reportDisconnecting(reason) { this.imAccount.connectionErrorReason = reason; },
@@ -62,7 +61,7 @@ function setup({requestObject, supportStorage = false, conflictAnswer, rejectSto
       }};
     }},
     MsnpChatControls: {refresh() {}},
-    MsnpSettings: {read: () => ({authUrl}), authOrigin: value => new URL(value).origin},
+    MsnpSettings: {read: () => ({authUrl})},
     MsnpMedia: {descriptor: () => ({type:3}), base64: bytes => Buffer.from(bytes).toString("base64")},
     MsnpProfile: {
       raster: bytes => ({bytes, dataURI:"data:image/png;base64,test"}),
@@ -99,13 +98,18 @@ function setup({requestObject, supportStorage = false, conflictAnswer, rejectSto
       uuid: {generateUUID: () => "{mock}"},
       wm: {getMostRecentWindow: () => conflictAnswer !== undefined ? {} : null},
       prompt: {
-        confirmEx() { calls.push(["conflict"]); return conflictAnswer; },
+        confirmEx(win, title, message) {
+          if (title === "Use saved Messenger password?") return confirmLegacy(message);
+          calls.push(["conflict"]);
+          return conflictAnswer;
+        },
         promptPassword(win, title, message, entry, label, remember) {
           entry.value = requestPassword(message, remember);
           return Boolean(entry.value);
         },
       },
       logins: {async searchLoginsAsync() {
+        if (lookupLogins) return lookupLogins();
         return [{username: adapter.normalizedName, password: adapter.imAccount.password}];
       }},
     },
@@ -298,6 +302,68 @@ test("changing the sign-in origin asks for that origin's password", async () => 
   assert.deepEqual(passwords, ["other service password"]);
   assert.equal(adapter.imAccount.password, "old service password");
   adapter.disconnect();
+});
+
+test("a legacy password is reused only after authorizing its configured origin", async () => {
+  let choice = 2;
+  let confirmations = 0;
+  const {adapter,prefs,passwords} = setup({confirmLegacy(message) {
+    assert.match(message, /https:\/\/example\.invalid/);
+    confirmations++;
+    return choice;
+  }});
+  prefs.delete("credentialOrigin");
+  adapter.imAccount.password = "legacy password";
+  adapter.connect();
+  assert.deepEqual(passwords, []);
+  assert.equal(prefs.has("credentialOrigin"), false);
+  choice = 0;
+  adapter.connect();
+  await tick();
+  assert.equal(prefs.get("credentialOrigin"), "https://example.invalid");
+  adapter.disconnect();
+  adapter.connect();
+  await tick();
+  assert.deepEqual(passwords, ["legacy password", "legacy password"]);
+  assert.equal(confirmations, 2);
+  adapter.disconnect();
+});
+
+test("choosing a new password for a legacy account never submits the unbound password", async () => {
+  const {adapter,prefs,passwords} = setup({confirmLegacy: () => 1, requestPassword: () => "current service password"});
+  prefs.delete("credentialOrigin");
+  adapter.imAccount.password = "old service password";
+  adapter.connect();
+  await tick();
+  assert.deepEqual(passwords, ["current service password"]);
+  assert.equal(prefs.get("credentialOrigin"), "");
+  adapter.disconnect();
+});
+
+test("a password rejected during reconnect loses its binding even if the save completed in flight", async () => {
+  let finishSave, rejectReconnect;
+  const saving = new Promise(resolve => { finishSave = resolve; });
+  const reconnecting = new Promise((resolve, reject) => { rejectReconnect = reject; });
+  let requests = 0;
+  let prompts = 0;
+  const {adapter,prefs,passwords} = setup({
+    requestPassword(message, remember) { remember.value = true; return ++prompts === 1 ? "replacement" : ""; },
+    lookupLogins: () => saving,
+    signIn: () => ++requests === 2 ? reconnecting : undefined,
+  });
+  prefs.set("credentialOrigin", "");
+  adapter.connect();
+  await tick();
+  adapter.disconnect();
+  adapter.connect();
+  finishSave([{username: adapter.normalizedName, password: "replacement"}]);
+  await tick();
+  assert.equal(prefs.get("credentialOrigin"), "https://example.invalid");
+  rejectReconnect(Object.assign(new Error("Fault"), {code: "auth"}));
+  await tick();
+  assert.deepEqual(passwords, ["replacement", "replacement"]);
+  assert.equal(prefs.get("credentialOrigin"), "");
+  assert.equal(prompts, 2);
 });
 
 test("cancelling the replacement prompt leaves the account disconnected after one rejection", async () => {

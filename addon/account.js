@@ -16,6 +16,16 @@ globalThis.MsnpAccount = (() => {
     return Object.keys(statuses).find(key => statuses[key] === info.statusType) || "NLN";
   }
 
+  function confirmSavedPassword(username, origin) {
+    const prompt = Services.prompt;
+    const flags = prompt.BUTTON_POS_0 * prompt.BUTTON_TITLE_IS_STRING +
+      prompt.BUTTON_POS_1 * prompt.BUTTON_TITLE_IS_STRING +
+      prompt.BUTTON_POS_2 * prompt.BUTTON_TITLE_CANCEL + prompt.BUTTON_POS_1_DEFAULT;
+    return prompt.confirmEx(null, "Use saved Messenger password?",
+      "Allow Thunderbird to send the password saved for " + username + " to " + origin + "?",
+      flags, "Use Saved Password", "Enter a Password", null, null, {});
+  }
+
   const buddyPrototype = {
     __proto__: GenericAccountBuddyPrototype,
     get canSendMessage() { return this._account.connected; },
@@ -42,13 +52,24 @@ globalThis.MsnpAccount = (() => {
       try { endpoints = MsnpSettings.read(this); }
       catch (err) { this.finish(Ci.prplIAccount.ERROR_INVALID_SETTINGS, err.message); return; }
       const authOrigin = new URL(endpoints.authUrl).origin;
-      let saved = false;
       let cached = nativeLogin && this.reconnectPassword?.origin === authOrigin ? this.reconnectPassword : null;
       if (cached) {
         password = cached.value;
       } else if (nativeLogin && this.prefs.getStringPref("credentialOrigin", "") === authOrigin) {
         password = this.imAccount.password;
-        saved = Boolean(password);
+      } else if (nativeLogin && !this.prefs.prefHasUserValue("credentialOrigin")) {
+        const legacyPassword = this.imAccount.password;
+        if (legacyPassword) {
+          const choice = confirmSavedPassword(this.name, authOrigin);
+          if (!this.provider.active || !this.connecting) return;
+          if (choice !== 0 && choice !== 1) {
+            this.finish(Ci.prplIAccount.ERROR_INVALID_SETTINGS, "Confirm the sign-in service to use the saved Messenger password.");
+            return;
+          }
+          if (choice === 0) password = this.imAccount.password;
+          this.prefs.setStringPref("credentialOrigin", password ? authOrigin : "");
+          this.imAccount.save();
+        }
       }
       if (nativeLogin && !password) {
         const entry = { value: "" };
@@ -121,8 +142,10 @@ globalThis.MsnpAccount = (() => {
         const rejected = !authenticated && error?.code === "auth";
         if (rejected && nativeLogin) {
           this.reconnectPassword = null;
-          if (saved || (cached && this.pendingPasswordSave === cached)) {
-            this.pendingPasswordSave = null;
+          const pendingSave = cached && this.pendingPasswordSave === cached;
+          if (pendingSave) this.pendingPasswordSave = null;
+          if (pendingSave || (this.prefs.getStringPref("credentialOrigin", "") === authOrigin &&
+              this.imAccount.password === password)) {
             this.prefs.setStringPref("credentialOrigin", "");
             this.imAccount.save();
           }
@@ -375,10 +398,6 @@ globalThis.MsnpAccount = (() => {
   return function create(provider, protocol, imAccount) {
     const account = Object.create(accountPrototype);
     account._init(protocol, imAccount);
-    // Accounts created before the wizard recorded the origin use their existing sign-in setting.
-    if (!account.prefs.prefHasUserValue("credentialOrigin")) {
-      account.prefs.setStringPref("credentialOrigin", MsnpSettings.authOrigin(account.getString("authUrl")));
-    }
     Object.assign(account, { provider, session: null, profileWrites: Promise.resolve(), pictureRevision: 0, buddies: new Map(), contacts: new Map(), requests: new Set(), avatarQueue: new Set(), avatarDownloads: new Map(), conversations: new Map() });
     provider.accounts.add(account);
     return account;
