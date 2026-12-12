@@ -77,7 +77,7 @@ globalThis.MsnpSoap = (() => {
       const fault = child(soapBody, "Fault") || child(root, "Fault");
       checkReply?.(root, fault);
       if (!response.ok) throw httpError();
-      if (!soapBody || fault) {
+      if (!soapBody || fault || (!checkReply && first(soapBody, "Fault"))) {
         throw new Error();
       }
       return soapBody;

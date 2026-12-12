@@ -130,6 +130,10 @@ TEST = r"""
   await MsnpRoster.membership({...opts, email, role: "Block", remove: false});
   await MsnpRoster.membership({...opts, email, role: "Pending", remove: true, membershipId: "Pending/x"});
   check(actions.join() === "ABContactAdd,ABContactUpdate,AddMember,DeleteMember", "Unexpected mutation operations");
+  mock = (url, action) => result(action, '<' + action + 'Result><PartialResult><s:Fault>untrusted diagnostic</s:Fault>'
+    + '</PartialResult></' + action + 'Result>');
+  const rosterError = await MsnpRoster.fetchSnapshot(opts).catch(error => error);
+  check(rosterError.message && !rosterError.message.includes("untrusted"), "Accepted a partial address book containing a fault");
   for (const bad of [template("<Fault>untrusted diagnostic</Fault>"), '<!DOCTYPE root>' + template("")]) {
     mock = () => bad;
     let rejected = false;

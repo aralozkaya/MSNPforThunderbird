@@ -187,3 +187,7 @@ A CrossTalk Azul request with a synthetic invalid identity returned HTTP 200 wit
 The protocol uses 16, 32, and 48 pixel PNGs rendered from the adjacent Msngr launcher foreground at revision `c9d0a035f5c9668b6a13775419c27cc9a58abc8f`. The shared source allowlist includes them in `.build/msnp-for-thunderbird-0.6.3-lite.xpi` and `.build/msnp-for-thunderbird-0.6.3-ruffle.xpi`.
 
 All 24 Node tests and the synthetic SOAP checks on Thunderbird 162.0 and 153.9.0 ESR passed. Both channels loaded the icon and reused the wizard password with Connect now and during automatic sign-in after cold restart, for both builds. Both channels also upgraded a disposable 0.6.2 beta profile and reused its existing wizard password automatically. The local builds are ready to install. Restart Thunderbird after updating.
+
+### PR #2 review
+
+Preserved rejection of SOAP faults nested in address book responses while allowing Passport to return faults for individual token requests. This prevents a partial address book from replacing the local roster. The synthetic SOAP suite and the `.build/msnp-sign-in-review.xpi` startup checks passed on both Thunderbird channels. CodeRabbit is reviewing PR #2 after it was marked ready for review.
