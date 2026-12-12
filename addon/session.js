@@ -57,6 +57,10 @@ globalThis.MsnpSession = (() => {
     return (raw || "").split(";")[0].replace(/^\d+:/, "").toLowerCase();
   }
 
+  function viaCircle(raw) {
+    return /;via=9:([^;]+)/i.exec(raw)?.[1];
+  }
+
   function deviceId(raw) {
     const id = String(raw || "").trim().replace(/^\{([^{}]+)\}$/, "$1").toLowerCase();
     return /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/.test(id) ? id : "";
@@ -183,11 +187,14 @@ globalThis.MsnpSession = (() => {
       this.groups = groups || new Map();
       this.circles.replace(circles, circleTicket);
       const seen = new Set();
-      const circleBuddies = [...this.circles.groups.values()].map(c => ({ ...c, listMask: c.blocked ? 5 : 3 }));
-      for (const contact of [...contacts, ...circleBuddies]) {
+      for (const contact of contacts) {
         const email = identity(contact.email);
         seen.add(email);
         this.updateContact(email, contact);
+      }
+      for (const circle of this.circles.groups.values()) {
+        seen.add(circle.email);
+        this.circles.publish(circle);
       }
       for (const [email, contact] of this.contacts) {
         if (seen.has(email) || contact.listMask === undefined) continue;
@@ -337,11 +344,12 @@ globalThis.MsnpSession = (() => {
         this.circles.receive(frame);
       } else if (command === "ILN" || command === "NLN") {
         const offset = command === "ILN" ? 1 : 0;
-        if (args[offset + 1]?.includes(";via=9:")) return;
-        const email = identity(args[offset + 1]);
+        const raw = args[offset + 1] || "";
+        if (raw.startsWith("9:")) return;
+        const email = identity(raw);
         const capsPattern = /^\d+(?::\d+)?$/;
         const separateNetworkId = command === "ILN" && /^\d+$/.test(args[offset + 2]) &&
-          (args.length - offset >= 6 || !/^\d+:/.test(args[offset + 1]) || !capsPattern.test(args[offset + 3]));
+          (args.length - offset >= 6 || !/^\d+:/.test(raw) || !capsPattern.test(args[offset + 3]));
         const nameIndex = offset + (separateNetworkId ? 3 : 2);
         let name = args[nameIndex] || email;
         try { name = decodeURIComponent(name); } catch {}
@@ -354,6 +362,12 @@ globalThis.MsnpSession = (() => {
             patch.extendedCapabilities = extra;
           }
         }
+        const circle = viaCircle(raw);
+        if (circle) {
+          patch.networkId = Number(/^\d+(?=:)/.exec(raw)?.[0] || (separateNetworkId ? args[offset + 2] : 1));
+          this.circles.updatePresence(circle, email, patch);
+          return;
+        }
         const object = args[nameIndex + 2];
         if (object === "0") patch.avatarDescriptor = null;
         else if (object) {
@@ -364,12 +378,21 @@ globalThis.MsnpSession = (() => {
         }
         this.updateContact(email, patch);
       } else if (command === "FLN") {
-        if (!args[0]?.includes(";via=9:")) {
-          this.updateContact(identity(args[0]), { status: "FLN", capabilities: 0, extendedCapabilities: 0 });
-        }
+        const raw = args[0] || "";
+        const circle = viaCircle(raw);
+        const email = identity(raw);
+        if (circle) this.circles.updatePresence(circle, email, {status: "FLN"});
+        else if (!raw.startsWith("9:")) this.updateContact(email, {status: "FLN", capabilities: 0, extendedCapabilities: 0});
       } else if (command === "UBX" && payload) {
-        if (args[0]?.includes(";via=9:")) return;
-        const own = identity(args[0]) === this.username.toLowerCase();
+        const raw = args[0] || "";
+        const circle = viaCircle(raw);
+        const email = identity(raw);
+        if (circle) {
+          this.circles.updateEndpointCapabilities(circle, email, payload);
+          return;
+        }
+        if (raw.startsWith("9:")) return;
+        const own = email === this.username.toLowerCase();
         if (!payload.length && own) {
           this.updateDevices(null);
           return;
@@ -379,7 +402,7 @@ globalThis.MsnpSession = (() => {
           this.updateDevices(doc);
         }
         const psm = doc.getElementsByTagName("PSM")[0];
-        if (psm) this.updateContact(identity(args[0]), { text: psm.textContent });
+        if (psm) this.updateContact(email, { text: psm.textContent });
       } else if ((command === "ADL" || command === "RML" || command === "NOT") && payload && this.rosterOptions) {
         clearTimeout(this.refreshTimer);
         this.refreshTimer = setTimeout(() => this.refreshContacts().catch(() => {}), 600);

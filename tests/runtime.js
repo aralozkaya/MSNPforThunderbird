@@ -268,11 +268,16 @@ async function run() {
             if (wink?.title === "Messenger wink playing" || wink?.title === "Messenger wink unavailable") break;
             await delay(85);
           }
-          if (wink?.title !== "Messenger wink playing" || sentWink)
-            throw new Error("Local preview failed for " + selector.selectedItem?.label);
+          if (wink?.title !== "Messenger wink playing" || sentWink) {
+            const errors = Services.console.getMessageArray().map(entry => entry.message)
+              .filter(message => /wink playback|msnp18-client.*chatControls/.test(message));
+            throw new Error(`Local preview failed for ${selector.selectedItem?.label} (${wink?.title || "tab missing"}) ${errors.at(-1) || ""}`);
+          }
           tabs.closeTab(wink);
-          perform("wink");
-          await delay(75);
+          for (let i = 0; i < 30 && picker.state === "hiding"; i++) await delay(50);
+          if (picker.state === "closed") perform("wink");
+          for (let i = 0; i < 30 && picker.state !== "open"; i++) await delay(50);
+          if (picker.state !== "open") throw new Error("The default wink picker did not reopen after preview.");
         }
         selector.selectedIndex = 1;
         perform("send-default-wink");
@@ -342,6 +347,134 @@ async function run() {
         if (profileChanges[1] !== null) throw new Error("Native profile picture removal was not queued");
       } finally { await IOUtils.remove(sourceIcon.path, {ignoreAbsent:true}); }
       return { nativeContactChat: true, composerDispatch: true, emoticonPreview: true, inlineEmoticon: true, messengerButtons: true, emoticonPicker: true, winkPicker: Boolean(args[1]), additionalStatuses: true, nativeProfilePicture: true, winkPlayback: Boolean(args[0]) };
+    } finally { adapter.disconnect(); }
+  }
+  if (op === "group-chat") {
+    const account = IMServices.accounts.getAccounts().find(a => a.name === synthetic);
+    const adapter = account.prplAccount.wrappedJSObject;
+    const circle = "00000000-0000-0000-0009-123456789012@example.invalid";
+    const groupKey = "circle:" + circle;
+    const peer = "group-member@example.invalid";
+    const other = "offline-member@example.invalid";
+    let opened, added, submitted, invited;
+    adapter.reportConnecting();
+    adapter.reportConnected();
+    adapter.session = {
+      circles: {
+        has: address => address === circle,
+        refreshMembers: key => { opened = key; },
+        sendText: (key, text) => { submitted = {key, text}; },
+        invite: async (key, email) => { invited = {key, email}; return true; },
+      },
+      chats: {leave() {}},
+      addContact: async email => {
+        added = email;
+        adapter.updateContact({email, listMask: 3, networkId: 1});
+      },
+      disconnect() {},
+    };
+    try {
+      const doc = main.document;
+      const list = doc.getElementById("contactlistbox");
+      const nicklist = doc.getElementById("nicklist");
+      const menu = doc.getElementById("participantListContextMenu");
+      const roles = new Map([[synthetic, "owner"], [peer, "administrator"], [other, "member"]]);
+      adapter.updateContact({email: circle, networkId: 9, listMask: 3, name: "Study room", status: "FLN",
+        participants: [synthetic, peer, other], memberRoles: roles, canInvite: true});
+      const contact = adapter.buddies.get(circle).buddy.contact;
+      const row = Array.from(doc.querySelectorAll('[is="chat-contact-richlistitem"]')).find(el => el.contact?.id === contact.id);
+      if (!row || row.contact.displayName !== "Study room (Group)" || row.contact.online) {
+        throw new Error("Circle contact row lacks a group label or shows stale availability.");
+      }
+      row.dispatchEvent(new main.MouseEvent("click", {bubbles:true, detail:2}));
+      await delay(100);
+      const group = adapter.conversations.get(groupKey);
+      const ui = IMServices.conversations.getUIConversation(group);
+      const view = list.selectedItem?.convView;
+      if (!group.isChat || view?.hidden || opened !== groupKey || ui.title !== "Study room (Group)" ||
+          !group.topic.startsWith("Offline") || nicklist.itemCount !== 3) {
+        throw new Error("Opening an offline Circle did not populate Thunderbird's native group view.");
+      }
+      const action = key => view.querySelector('[data-msnp-action="' + key + '"]');
+      const participant = (email = peer) => [...nicklist.children].find(item => item.chatBuddy?.name === email);
+      const roleLabel = email => participant(email)?.querySelector(".msnp-member-role")?.value;
+      const invite = action("invite-member");
+      if (roleLabel(synthetic) !== "You · Owner" || !participant(synthetic).chatBuddy.founder ||
+          roleLabel(peer) !== "Administrator" || !participant(peer).chatBuddy.admin || roleLabel(other) !== "Member" || invite?.hidden) {
+        throw new Error("The native participant list did not display Circle roles or the signed-in member.");
+      }
+      roles.set(synthetic, "member");
+      adapter.updateContact({email: circle, memberRoles: roles, canInvite: false});
+      if (!invite.hidden || roleLabel(synthetic) !== "You · Member" || participant(synthetic).chatBuddy.founder) {
+        throw new Error("Revoked Circle privileges remained visible.");
+      }
+      roles.set(synthetic, "administrator");
+      adapter.updateContact({email: circle, memberRoles: roles, canInvite: true});
+      const address = "invitee@example.invalid";
+      invite.doCommand();
+      await delay(75);
+      const invitation = view.querySelector('[aria-label="Invite group member"]');
+      if (invitation.state !== "open") throw new Error("The Circle invitation form did not open.");
+      invitation.querySelector("input").value = address;
+      action("send-invitation").doCommand();
+      await delay(50);
+      if (invited?.key !== groupKey || invited.email !== address || invitation.state !== "closed") {
+        throw new Error("The invitation form did not dispatch the Circle invitation.");
+      }
+      if (!view.inputBox.disabled || !action("nudge")?.hidden ||
+          ["sendfile", "wink", "voiceclip", "emoticon", "invite"].some(action)) {
+        throw new Error("Circle showed a direct-only or unavailable action.");
+      }
+      adapter.updateContact({email: circle, status: "NLN", canNudge: true, participants: [synthetic, peer]});
+      if (view.inputBox.disabled || !contact.online || group.topic !== "Online" || action("nudge").hidden || nicklist.itemCount !== 2) {
+        throw new Error("Circle status, nudge, or participant list failed to update.");
+      }
+      view.inputBox.value = "Unsent draft";
+      adapter.updateContact({email: circle, status: "FLN", canNudge: false});
+      if (!view.inputBox.disabled || view.inputBox.value !== "Unsent draft") throw new Error("Going offline discarded the draft.");
+      adapter.updateContact({email: circle, status: "NLN", canNudge: true});
+      view.inputBox.value = "";
+      view.sendMsg("Hello group");
+      await delay(50);
+      if (submitted?.key !== groupKey || submitted.text !== "Hello group") throw new Error("Group send used the wrong channel.");
+
+      async function showMemberMenu() {
+        const item = participant();
+        const bounds = item.getBoundingClientRect();
+        main.synthesizeMouseEvent("contextmenu", bounds.left + bounds.width / 2, bounds.top + bounds.height / 2,
+          {button: 2, clickCount: 1, inputSource: main.MouseEvent.MOZ_SOURCE_MOUSE});
+        await delay(50);
+      }
+      const add = menu.querySelector('[data-msnp-action="member-add"]');
+      const dm = menu.querySelector('[data-msnp-action="member-message"]');
+      await showMemberMenu();
+      if (menu.state !== "open" || add.hidden || dm.hidden) {
+        throw new Error(`The native participant menu lacks Messenger actions (${menu.state}, ${add.hidden}, ${dm.hidden}).`);
+      }
+      dm.doCommand();
+      menu.hidePopup();
+      const direct = adapter.conversations.get(peer);
+      if (!direct || direct.isChat || adapter.buddies.has(peer) || list.selectedItem?.conv?.target?.wrappedJSObject !== direct) {
+        throw new Error("The Messenger participant menu did not focus a private conversation.");
+      }
+      direct.close();
+      main.chatHandler.focusConversation(ui);
+      await showMemberMenu();
+      add.doCommand();
+      menu.hidePopup();
+      await delay(50);
+      if (added !== peer || !adapter.buddies.has(peer)) throw new Error("Adding a Circle member did not create a Messenger contact.");
+      await showMemberMenu();
+      if (!add.hidden || dm.hidden) throw new Error("The participant menu offered to add an existing contact.");
+      menu.hidePopup();
+      participant().dispatchEvent(new main.MouseEvent("click", {bubbles:true, detail:2}));
+      if (list.selectedItem?.conv?.target?.name !== peer || list.selectedItem.conv.isChat) {
+        throw new Error("Thunderbird's native participant double-click did not focus a private conversation.");
+      }
+      adapter.updateContact({email: circle, listMask: 0, removed: true});
+      if (!group.left || adapter.buddies.has(circle)) throw new Error("A removed Circle stayed active.");
+      group.close();
+      return {nativeGroup: true, availability: true, participants: true, roles: true, invite: true, addContact: true, privateMessage: true};
     } finally { adapter.disconnect(); }
   }
   if (op === "account-settings") {

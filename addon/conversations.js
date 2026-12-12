@@ -40,9 +40,8 @@ globalThis.MsnpConversations = (() => {
   function close() {
     clearTimeout(this.typingExpiry);
     this._account.conversations.delete(this.name);
-    this._account.session?.circles?.closeConversation(this.name);
-    this._account.session?.chats?.leave(this.name);
-    GenericConvIMPrototype.close.call(this);
+    if (!this.name.startsWith("circle:")) this._account.session?.chats?.leave(this.name);
+    (this.isChat ? GenericConvChatPrototype : GenericConvIMPrototype).close.call(this);
   }
 
   const direct = {
@@ -57,25 +56,57 @@ globalThis.MsnpConversations = (() => {
   const group = {
     __proto__: GenericConvChatPrototype, dispatchMessage, close, prepareForDisplaying,
     get title() {
-      return this._account?.session?.circles?.get(this.name)?.name || this.roomTitle || "Messenger group chat";
+      const name = this.circle?.name || this.roomTitle;
+      return name ? name + " (Group)" : "Messenger group chat";
     },
-    setMembers(members) {
+    get topic() {
+      if (!this.name.startsWith("circle:")) return "";
+      if (!(this.circle?.listMask & 1)) return "This Messenger group is unavailable.";
+      if (this.left) return "Disconnected from Messenger.";
+      if (this.circle.blocked) return "This Messenger group is blocked.";
+      return this.circle.status === "NLN" ? "Online" : "Offline · No other group members are online";
+    },
+    syncCircle(contact) {
+      const oldTitle = this.title, oldTopic = this.topic;
+      this.circle = contact;
+      this.left = !(contact?.listMask & 1);
+      this.setMembers(this.left ? [] : contact.participants || [], contact?.memberRoles);
+      if (this.title !== oldTitle) this.notifyObservers(null, "update-conv-title");
+      if (this.topic !== oldTopic) this.notifyObservers(null, "chat-update-topic");
+    },
+    getNormalizedChatBuddyName(nick) {
+      return nick === this.nick ? "" : nick;
+    },
+    setMembers(members, roles) {
       const names = new Set(members);
-      names.add(this._account.name);
+      if (!this.left) names.add(this.nick);
       for (const nick of this._participants.keys()) {
         if (!names.has(nick)) this.removeParticipant(nick);
       }
       const added = [];
       for (const nick of names) {
-        if (this._participants.has(nick)) continue;
+        const founder = roles?.get(nick) === "owner";
+        const admin = roles?.get(nick) === "administrator";
+        const existing = this._participants.get(nick);
+        if (existing) {
+          if (existing.founder !== founder || existing.admin !== admin) {
+            Object.assign(existing, {founder, admin});
+            this.notifyObservers(existing, "chat-buddy-update");
+          }
+          continue;
+        }
         const member = Object.create(GenericConvChatBuddyPrototype);
-        member.name = nick;
+        Object.assign(member, {name: nick, founder, admin});
         this._participants.set(nick, member);
         added.push(member);
       }
       if (added.length) this.notifyObservers(new nsSimpleEnumerator(added), "chat-buddy-add");
-      this.roomTitle = [...names].filter(nick => nick !== this._account.name).join(", ");
-      this.notifyObservers(null, "update-conv-title");
+      if (!this.name.startsWith("sb:")) return;
+      const title = [...names].filter(nick => nick !== this.nick).join(", ");
+      if (title !== this.roomTitle) {
+        this.roomTitle = title;
+        this.notifyObservers(null, "update-conv-title");
+      }
     },
   };
 
@@ -83,18 +114,23 @@ globalThis.MsnpConversations = (() => {
     let conv = account.conversations.get(key);
     if (conv) return conv;
     conv = Object.create(isGroup ? group : direct);
-    if (isGroup) conv._init(account, key, account.name);
+    if (isGroup) conv._init(account, key, account.normalize(account.name));
     else {
       conv.buddy = account.buddies.get(key) || null;
       conv._init(account, key);
     }
     account.conversations.set(key, conv);
+    if (key.startsWith("circle:")) {
+      conv.syncCircle(account.contacts.get(key.slice("circle:".length)));
+      account.session?.circles?.refreshMembers(key);
+    }
     return conv;
   }
 
   function handle(account, type, data) {
     if (!data?.conversation || (type === "wink" && !msnpWinkPage)) return;
     const key = data.conversation;
+    if (type === "typing" && key.startsWith("circle:")) return;
     if (type === "group-ended") {
       const closed = account.conversations.get(key);
       if (closed?.isChat) {

@@ -14,6 +14,12 @@ The status menu in Chat and Chat Accounts includes Away, Idle, and Invisible. Th
 
 Double-click a Messenger contact in Thunderbird Chat to open the message composer. Direct chats can also be opened when a contact is offline while your own account is connected. The protocol handles Unicode message chunks, Circle text, and queued offline messages. You can turn off queued offline message retrieval per account.
 
+Accepted Messenger Circles are labeled **(Group)** in the contact list and open in Thunderbird’s group chat view. Double-click a participant to open a private chat, or right-click to send a private message or add the participant to Messenger contacts. The participant list includes accepted members returned by the Circle address book and currently connected members reported by the server.
+
+The participant list labels your entry **You** and shows the roles reported by the Circle address book. Owners and administrators can choose **More → Invite group member…**. CrossTalk Azul exposes removal of other members through its server-operator interface. [CrossTalk Azul Circle administration](https://github.com/CubeNotFound/CrossTalk-AZUL-fork/blob/3b5543c34c74a34c25e232daf2962c9b7133cbec/front/admin/entry.py#L443-L463)
+
+A Circle is online when another accepted member is online, including members who are Busy or Away. The group composer keeps its draft while the Circle is offline. Nudges are available when every online recipient supports them. File transfers, custom emoticon uploads, and recorded voice clips are available in direct chats.
+
 ## Messenger conversation controls
 
 - **Send file** opens Thunderbird’s file picker. A file must contain at least one byte for Messenger to confirm delivery. **Nudge** sends a Messenger nudge. **Emoticons** opens the Messenger 2009 palette. Select an icon to insert its text shortcut into your draft.

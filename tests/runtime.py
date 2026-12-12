@@ -60,6 +60,7 @@ if __name__ == "__main__":
                 client.send("WebDriver:SetTimeouts", {"script": 180000})
                 client.connection.settimeout(185)
             print(execute(client, "open-chat", fixture, args.default_winks, args.no_winks), flush=True)
+            print(execute(client, "group-chat"), flush=True)
             print(execute(client, "account-settings"), flush=True)
             if args.live_env:
                 client.send("WebDriver:SetTimeouts", {"script": 180000})
