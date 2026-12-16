@@ -181,9 +181,10 @@ globalThis.MsnpSession = (() => {
     }
 
     async readRoster() {
-      const {contacts, circles, groups, circleTicket, ownerName} = await MsnpRoster.fetchSnapshot(this.rosterOptions);
+      const {contacts, circles, groups, circleTicket, ownerName, ownerCid} = await MsnpRoster.fetchSnapshot(this.rosterOptions);
       if (this.signal.aborted) throw new Error("Roster sync cancelled.");
       this.ownerName = ownerName;
+      if (this.profileOptions && ownerCid) this.profileOptions.ownerCid = ownerCid;
       this.groups = groups || new Map();
       this.circles.replace(circles, circleTicket);
       const seen = new Set();
@@ -229,7 +230,7 @@ globalThis.MsnpSession = (() => {
         await this.ns.request("UUX", [], "<Data><PSM>" + xml(text) + "</PSM><MachineGuid>" +
           xml(this.device) + "</MachineGuid></Data>");
       }
-      await this.ns.request("CHG", [status, "2684354560:0", this.picture || "0"]);
+      await this.ns.request("CHG", [status, "2684354560:0", ...(this.picture ? [this.picture] : [])]);
     }
 
     async setPicture(bytes) {
@@ -313,9 +314,46 @@ globalThis.MsnpSession = (() => {
         if (id) devices.set(id, node.querySelector("EpName")?.textContent.trim() ||
           devices.get(id) || this.devices.get(id) || "Messenger device");
       }
+      const changed = devices.size !== this.devices.size || [...devices.keys()].some(id => !this.devices.has(id));
       this.devices = devices;
+      if (changed && this.ownAnnouncement) this.options.onPictureAnnouncement?.();
       for (const [id, logout] of this.deviceLogouts) {
         if (logout.acknowledged && !devices.has(id)) logout.finish();
+      }
+    }
+
+    ownPictureAnnouncement(raw, descriptor) {
+      const device = deviceId(raw.split(";")[1]);
+      if ((raw.includes(";") && !device) || device === this.device || descriptor === undefined) return;
+      let sha = "";
+      if (descriptor) {
+        let meta;
+        try { meta = MsnpMedia.descriptor(descriptor); } catch { return; }
+        if (meta.type !== 3 || meta.creator !== this.username.toLowerCase()) return;
+        sha = meta.sha;
+        if (!device && this.picture && this.picture !== "0" && MsnpMedia.descriptor(this.picture).sha === sha) return;
+      } else if (!device) return;
+      if (this.ownAnnouncement?.sha === sha && this.ownAnnouncement.device === device) return;
+      this.ownAnnouncement = {device, descriptor, sha};
+      this.options.onPictureAnnouncement?.();
+    }
+
+    async siblingPicture(local, stored) {
+      const announcement = this.ownAnnouncement;
+      if (!announcement || announcement === this.ignoredAnnouncement) return;
+      const {device, descriptor, sha} = announcement;
+      const others = [...this.devices.keys()].filter(id => id !== this.device);
+      if (!others.length || (device && !others.includes(device))) return;
+      if (!descriptor) return null;
+      for (const bytes of [local, stored]) {
+        if (bytes && await MsnpMedia.hash(bytes) === sha) return bytes;
+      }
+      for (const id of device ? [device, ...others.filter(other => other !== device)] : others) {
+        if (this.signal.aborted || this.ownAnnouncement !== announcement) return;
+        try {
+          const bytes = await this.chats.requestObject(this.username, descriptor, {background: true, device: id});
+          return MsnpProfile.cleared(bytes) ? null : MsnpProfile.raster(bytes, true).bytes;
+        } catch {}
       }
     }
 
@@ -376,7 +414,8 @@ globalThis.MsnpSession = (() => {
             if (/^<msnobj(?:\s|\/?>)/i.test(descriptor)) patch.avatarDescriptor = descriptor;
           } catch {}
         }
-        this.updateContact(email, patch);
+        if (email === this.username.toLowerCase()) this.ownPictureAnnouncement(raw, patch.avatarDescriptor);
+        else this.updateContact(email, patch);
       } else if (command === "FLN") {
         const raw = args[0] || "";
         const circle = viaCircle(raw);

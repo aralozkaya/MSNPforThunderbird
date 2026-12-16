@@ -41,6 +41,33 @@ TEST = r"""
       receiver.boardClosed(b);
     }
   }
+  const owner = "same@example.invalid";
+  const id1 = "11111111-1111-1111-1111-111111111111", id2 = "22222222-2222-2222-2222-222222222222";
+  const a = new MsnpTransfers({username:owner, endpointId:id1, emit(){}});
+  const b = new MsnpTransfers({username:owner, endpointId:id2, emit(){}});
+  const incoming = {key:to, peer:to, members:new Set([to])};
+  const outgoing = {key:owner, peer:owner, members:new Set(), devices:new Map()};
+  function relay(target, board, sourceId) {
+    return (dest, packet) => setTimeout(() => target.receive(board, owner, new Map([
+      ["p2p-src", owner + ";{" + sourceId + "}"], ["p2p-dest", dest]
+    ]), packet), 0);
+  }
+  incoming.sendP2P = relay(b, outgoing, id1);
+  outgoing.sendP2P = relay(a, incoming, id2);
+  try {
+    const gif = Uint8Array.from(atob("R0lGODlhAQABAIAAAAAAAP///yH5BAAKAAAALAAAAAABAAEAAAIBTCwAAAAAAQABAAACAUQAOw=="), c => c.charCodeAt(0));
+    const meta = MsnpMedia.descriptor(await a.store.publish(3, gif, {pinPicture:true}));
+    a.store.confirmPicture();
+    const received = await b.requestObject(outgoing, meta, id1);
+    if (MsnpMedia.base64(gif) !== MsnpMedia.base64(received)) throw new Error("Sibling GIF changed");
+    a.store.confirmPicture();
+    let denied = false;
+    try { await b.requestObject(outgoing, meta, id1); } catch { denied = true; }
+    if (!denied) throw new Error("Cleared picture was still served");
+  } finally {
+    a.boardClosed(incoming);
+    b.boardClosed(outgoing);
+  }
   const frames = [];
   const chat = new MsnpChats({username:from,endpointId:"00000000-0000-0000-0000-000000000001",emit(){}});
   chat.boardFor = async () => ({key:to,peer:to,send: async frame => frames.push(new TextDecoder().decode(frame))});

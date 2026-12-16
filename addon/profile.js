@@ -6,6 +6,11 @@ globalThis.MsnpProfile = (() => {
   const path = "/storageservice/SchematizedStore.asmx";
   const maxBytes = 1024 * 1024;
 
+  // Exact storage-only removal marker shared with Msngr.
+  const marker = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAYAAADimHc4AAAARElEQVR4nO3BMREAMAgEsDeIjm4M4P+uHpiTpLbzJgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwN0HTP8CCMbfZuAAAAAASUVORK5CYII="), c => c.charCodeAt(0));
+  const equal = (a, b) => a === b || Boolean(a && b && a.length === b.length && a.every((v, i) => v === b[i]));
+  const cleared = bytes => equal(bytes, marker);
+
   function dimensions(data) {
     const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
     if (data.length >= 33 && view.getUint32(0) === 0x89504e47 && view.getUint32(4) === 0x0d0a1a0a &&
@@ -32,8 +37,8 @@ globalThis.MsnpProfile = (() => {
     throw new Error("The picture must be a PNG, JPEG, or GIF image.");
   }
 
-  // Flatten the first frame through Thunderbird's decoder before handing an image to chat UI or peers.
-  function raster(data) {
+  // Decode through Gecko before exposing original bytes. Static previews use the scaled first frame.
+  function raster(data, original = false) {
     if (!(data instanceof Uint8Array) && !(ArrayBuffer.isView(data) && data.BYTES_PER_ELEMENT === 1)) {
       throw new Error("The display picture has an invalid format.");
     }
@@ -54,6 +59,9 @@ globalThis.MsnpProfile = (() => {
       const count = input.available();
       if (!count || count > maxBytes) throw new Error();
       const binary = input.readBytes(count);
+      if (original) {
+        return {bytes: data, mime: type, width, height, dataURI: "data:" + type + ";base64," + MsnpMedia.base64(data)};
+      }
       return { bytes: Uint8Array.from(binary, b => b.charCodeAt(0)), mime: "image/png", width: w, height: h,
         dataURI: "data:image/png;base64," + btoa(binary) };
     } catch {
@@ -108,7 +116,7 @@ globalThis.MsnpProfile = (() => {
         data.set(chunk, offset);
         offset += chunk.length;
       }
-      return raster(data);
+      return raster(data, true);
     } catch {
       throw new Error("The Messenger display picture could not be downloaded or decoded.");
     } finally {
@@ -138,13 +146,16 @@ globalThis.MsnpProfile = (() => {
     if (!profile) throw new Error("The storage service did not return a profile.");
     const expression = first(profile, "ExpressionProfile");
     const photo = expression && first(expression, "Photo");
-    const tile = photo && all(photo, "DocumentStream").find(item =>
+    const streams = photo ? all(photo, "DocumentStream") : [];
+    const emptyPlaceholder = streams.length && streams.every(stream => direct(stream, "DataSize") === "0" &&
+      !direct(stream, "MimeType") && direct(stream, "DocumentStreamName") === "UserTileSmall");
+    const tile = streams.find(item =>
       direct(item, "DocumentStreamType") === "UserTileStatic" || direct(item, "DocumentStreamName") === "UserTileStatic");
     const source = photo ? direct(tile, "PreAuthURL") : direct(expression, "StaticUserTilePublicURL");
     const avatarUrl = tileUrl(source, endpoint(options.url, path));
     return { profileId: direct(profile, "ResourceID"), expressionId: direct(expression, "ResourceID"),
       photoId: direct(photo, "ResourceID"), displayName: direct(expression, "DisplayName"),
-      personalStatus: direct(expression, "PersonalStatus"), avatarUrl, avatarUnavailable: Boolean(source && !avatarUrl) };
+      personalStatus: direct(expression, "PersonalStatus"), avatarUrl, avatarUnavailable: !expression || Boolean((source || (photo && !emptyPlaceholder)) && !avatarUrl) };
   }
 
   async function update(options) {
@@ -162,27 +173,67 @@ globalThis.MsnpProfile = (() => {
       ${clear.length ? "<profileAttributesToDelete><ExpressionProfileAttributes>" + clear.join("") + "</ExpressionProfileAttributes></profileAttributesToDelete>" : ""}`);
   }
 
-  async function setAvatar(options) {
-    const { profileId, expressionId, photoId, bytes } = options;
-    if (bytes === null) {
-      if (!photoId) {
-        if (options.avatarUrl || options.avatarUnavailable) throw new Error("The server picture has no removable photo ID.");
-        return;
-      }
-      if (!expressionId) throw new Error("Load the photo's storage profile before removing it.");
-      await call(options, "DeleteRelationships", `<sourceHandle><ResourceID>${escape(expressionId)}</ResourceID></sourceHandle>
-        <targetHandles><ObjectHandle><ResourceID>${escape(photoId)}</ResourceID></ObjectHandle></targetHandles>`);
-      if (options.canContinue && !options.canContinue()) return;
-      const updated = await read(options);
-      if (updated.avatarUrl || updated.avatarUnavailable) throw new Error("The storage service retained the display picture.");
-      return;
+  async function snapshot(options) {
+    const profile = await read(options);
+    if (profile.avatarUnavailable) throw new Error("The server picture metadata is incomplete.");
+    try {
+      const image = profile.avatarUrl && await readAvatar({...options, ...profile});
+      return {...profile, bytes: image?.bytes || null};
+    } catch (error) {
+      error.profile = profile;
+      throw error;
     }
+  }
+
+  // Compare a decoded first frame with a resized, cropped or letterboxed roaming tile.
+  async function matches(original, stored) {
+    if (equal(original, stored)) return true;
+    if (!original || !stored || cleared(stored) || dimensions(stored)[0] === "image/gif") return false;
+    const win = Services.wm.getMostRecentWindow("mail:3pane") || Services.wm.getMostRecentWindow(null);
+    async function frame(bytes) {
+      const image = new win.Image();
+      image.src = raster(bytes).dataURI;
+      await image.decode();
+      return image;
+    }
+    if (!win) return false;
+    const [source, target] = await Promise.all([frame(original), frame(stored)]);
+    function pixels(image, scale) {
+      const canvas = win.document.createElementNS("http://www.w3.org/1999/xhtml", "canvas");
+      canvas.width = canvas.height = 32;
+      const ctx = canvas.getContext("2d");
+      const w = scale ? image.width * scale : 32, h = scale ? image.height * scale : 32;
+      ctx.drawImage(image, (32 - w) / 2, (32 - h) / 2, w, h);
+      return ctx.getImageData(0, 0, 32, 32).data;
+    }
+    const reference = pixels(target);
+    const scales = [0];
+    if (target.width === target.height && source.width !== source.height) {
+      scales.push(32 / Math.max(source.width, source.height), 32 / Math.min(source.width, source.height));
+    }
+    return scales.some(scale => {
+      const sampled = pixels(source, scale);
+      let total = 0, close = 0;
+      for (let i = 0; i < sampled.length; i += 4) {
+        let diff = Math.abs(sampled[i+3] - reference[i+3]);
+        for (let c = 0; c < 3; c++) {
+          diff += Math.abs(sampled[i+c]*sampled[i+3] - reference[i+c]*reference[i+3]) / 255;
+        }
+        total += diff;
+        if (diff <= 96) close++;
+      }
+      return total <= 1024 * 48 && close >= 1024 * 0.85;
+    });
+  }
+
+  async function writePhoto(options, bytes) {
+    const {profileId, photoId} = options;
     if (!photoId && !profileId) throw new Error("Load the storage profile before adding a photo.");
-    const image = raster(bytes);
+    const image = raster(bytes, true);
     const photo = `<document xsi:type="Photo">${photoId ? "<ResourceID>" + escape(photoId) + "</ResourceID>" : ""}
-      <Name>Messenger display picture</Name><DocumentStreams><DocumentStream xsi:type="PhotoStream"><DataSize>0</DataSize>
-      <MimeType>image/png</MimeType><DocumentStreamType>UserTileStatic</DocumentStreamType>
-      <Data>${image.dataURI.slice("data:image/png;base64,".length)}</Data></DocumentStream></DocumentStreams></document>`;
+      <Name>Messenger display picture</Name><DocumentStreams><DocumentStream xsi:type="PhotoStream"><DataSize>${bytes.length}</DataSize>
+      <MimeType>${image.mime}</MimeType><DocumentStreamType>UserTileStatic</DocumentStreamType>
+      <Data>${image.dataURI.split(",")[1]}</Data></DocumentStream></DocumentStreams></document>`;
     if (photoId) {
       await call(options, "UpdateDocument", photo);
       return photoId;
@@ -195,5 +246,65 @@ globalThis.MsnpProfile = (() => {
     return id;
   }
 
-  return { raster, read, readAvatar, update, setAvatar };
+  async function setAvatar(options) {
+    const {bytes, previous, canContinue = () => true} = options;
+    function check() {
+      if (!canContinue() || options.signal?.aborted) throw new Error("The picture selection changed.");
+    }
+    const fresh = await snapshot(options);
+    check();
+    if (["profileId", "expressionId", "photoId"].some(key => options[key] && options[key] !== fresh[key]) ||
+        !equal(previous, fresh.bytes)) {
+      throw new Error("The roaming picture changed before the update.");
+    }
+    const {expressionId, photoId} = fresh;
+    const sameProfile = state => state.profileId === fresh.profileId && state.expressionId === expressionId;
+    const target = {...options, ...fresh};
+    let id = photoId;
+    if (bytes) {
+      if (cleared(bytes)) throw new Error("This image is reserved for removing a roaming picture.");
+      if (fresh.bytes && !photoId) throw new Error("The server returned an existing picture without a photo ID.");
+      id = await writePhoto(target, bytes);
+    } else {
+      if (!fresh.bytes || cleared(fresh.bytes)) return null;
+      if (!id || !expressionId) throw new Error("The server returned incomplete photo identifiers.");
+      await call(options, "DeleteRelationships", `<sourceHandle><ResourceID>${escape(expressionId)}</ResourceID></sourceHandle>
+        <targetHandles><ObjectHandle><ResourceID>${escape(photoId)}</ResourceID></ObjectHandle></targetHandles>`);
+    }
+
+    async function verify() {
+      let state;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (attempt) await new Promise(resolve => setTimeout(resolve, 250 * attempt));
+        check();
+        try { state = await snapshot(options); }
+        catch (error) {
+          if (attempt < 2) continue;
+          // Some services create a GIF document but cannot serve it until it contains a PNG.
+          if (bytes && !previous && error.profile?.photoId === id && sameProfile(error.profile)) {
+            return {confirmed: false, state: error.profile};
+          }
+          throw error;
+        }
+        check();
+        if (!sameProfile(state) || (state.photoId && state.photoId !== id)) throw new Error("The roaming profile changed.");
+        if (bytes ? await matches(bytes, state.bytes) : !state.bytes || cleared(state.bytes)) {
+          return {confirmed: true, bytes: bytes && state.bytes};
+        }
+        if (!equal(state.bytes, previous)) throw new Error("Another picture was found while verifying the update.");
+      }
+      return {confirmed: false, state};
+    }
+    const result = await verify();
+    if (result.confirmed) return result.bytes;
+    check();
+    if (result.state.photoId === id && id && (!bytes || dimensions(bytes)[0] !== "image/png")) {
+      await writePhoto({...target, photoId: id}, bytes ? raster(bytes).bytes : marker);
+      const fallback = await verify();
+      if (fallback.confirmed) return fallback.bytes;
+    }
+    throw new Error("The storage service did not confirm the picture update.");
+  }
+
+  return {raster, snapshot, matches, cleared, read, readAvatar, update, setAvatar};
 })();

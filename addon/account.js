@@ -115,6 +115,12 @@ globalThis.MsnpAccount = (() => {
           }
         },
         onContact: contact => { if (this.session === session) this.updateContact(contact); },
+        onPictureAnnouncement: () => {
+          if (this.session !== session || !this.getBool("syncPicture")) return;
+          if (this.pictureEdit && session.ownAnnouncement !== this.pictureEdit.announcement) this.pictureEdit = null;
+          this.pictureRevision++;
+          this.refreshOwnPicture();
+        },
         onChat: (type, data) => { return this.session === session && MsnpConversations.handle(this, type, data); },
         onError: err => { if (this.session === session) this.failed(err); },
       });
@@ -169,8 +175,14 @@ globalThis.MsnpAccount = (() => {
       if (!this.prefs.prefHasUserValue("overridePicture")) this.pictureSelectionChanged();
     },
     async selectPicture(bytes) {
-      if (bytes === undefined) this.prefs.clearUserPref("overridePicture");
-      else this.prefs.setStringPref("overridePicture", bytes ? MsnpMedia.base64(MsnpProfile.raster(bytes).bytes) : "");
+      if (bytes && MsnpProfile.cleared(bytes)) throw new Error("This image is reserved for clearing a roaming picture.");
+      if (bytes) bytes = MsnpProfile.raster(bytes, true).bytes;
+      if (this.connected && this.session?.profileOptions && this.getBool("syncPicture")) {
+        this.pictureEdit = {bytes, announcement: this.session.ownAnnouncement};
+      } else {
+        this.pictureEdit = null;
+        MsnpProfileSync.savePicture(this.prefs, bytes);
+      }
       this.pictureSelectionChanged();
       await this.profileWrites;
     },
@@ -182,6 +194,7 @@ globalThis.MsnpAccount = (() => {
     },
     setBool(name) {
       if (name !== "syncPicture") return;
+      this.pictureEdit = null;
       this.pictureRevision++;
       this.deferredPictureConflict = null;
       this.refreshOwnPicture(true);
@@ -198,6 +211,7 @@ globalThis.MsnpAccount = (() => {
         })
         .catch(error => {
           if (session !== this.session || revision !== this.pictureRevision) return;
+          this.pictureEdit = null;
           this.WARN("Could not synchronize the Messenger profile picture: " + error.message);
           const win = Services.wm.getMostRecentWindow("mail:3pane");
           if (showError && win) Services.prompt.alert(win, "Messenger display picture", error.message);
@@ -238,6 +252,7 @@ globalThis.MsnpAccount = (() => {
     finish(reason, message) {
       const session = this.session;
       this.session = null;
+      this.pictureEdit = null;
       this.stopPendingStatus?.();
       this.stopPendingStatus = null;
       clearInterval(this.avatarTimer);
@@ -311,7 +326,12 @@ globalThis.MsnpAccount = (() => {
         const bytes = await session.chats.requestObject(email, descriptor, {background});
         if (session !== this.session || descriptor !== this.contacts.get(email)?.avatarDescriptor ||
             buddy !== this.buddies.get(email)) return;
-        buddy.buddyIconFilename = MsnpProfile.raster(bytes).dataURI;
+        if (MsnpProfile.cleared(bytes)) {
+          buddy.buddyIconFilename = "";
+          this.contacts.get(email).avatarDescriptor = null;
+        } else {
+          buddy.buddyIconFilename = MsnpProfile.raster(bytes, true).dataURI;
+        }
       })();
       this.avatarDownloads.set(email, {descriptor, buddy, task});
       try { await task; }

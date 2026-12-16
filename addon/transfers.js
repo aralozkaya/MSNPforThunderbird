@@ -209,7 +209,8 @@ globalThis.MsnpTransfers = (() => {
     }
 
     receive(board, sender, headers, bytes) {
-      if (board.key?.startsWith("sb:") || !board.members.has(sender) || sender === this.chats.username) return;
+      const sibling = sender === this.chats.username;
+      if (!sibling && (board.key?.startsWith("sb:") || !board.members.has(sender))) return;
       const from = (headers.get("p2p-src") || sender).toLowerCase();
       const to = (headers.get("p2p-dest") || "").toLowerCase();
       const [user, device] = from.split(";");
@@ -217,6 +218,7 @@ globalThis.MsnpTransfers = (() => {
       if (user !== sender || destination !== this.chats.username) return;
       if (localDevice && P.unbrace(localDevice) !== P.unbrace(this.chats.endpointId).toLowerCase()) return;
       if (device && !P.GUID.test(P.unbrace(device))) return;
+      if (sibling && (!localDevice || !device || P.unbrace(device) === P.unbrace(localDevice))) return;
       const version = device ? 2 : 1;
       const remote = version === 2 ? from : user;
       this.bridge(board, remote, version).receive(bytes);
@@ -321,6 +323,7 @@ globalThis.MsnpTransfers = (() => {
       const sender = /^<msnmsgr:([^>]+)>$/i.exec(slp.headers.get("from") || "")?.[1]?.toLowerCase();
       if (recipient !== bridge.local || sender !== bridge.remote) return;
       if (await this.objectControl(bridge, slp)) return;
+      if (bridge.remote.split(";")[0] === this.chats.username) return;
       const call = this.calls.get(id);
       if (call && call.bridge !== bridge) return;
       if (first.startsWith("INVITE ") && type === sessionType) {
@@ -399,13 +402,13 @@ globalThis.MsnpTransfers = (() => {
       else call.resolve?.(bytes);
     }
 
-    requestObject(board, meta) {
+    requestObject(board, meta, device) {
       if (meta.creator !== board.peer) return Promise.reject(new Error("Messenger object creator does not match its sender."));
-      const pending = [...this.objects.values()].find(c => c.peer === board.peer && c.resolve &&
+      const remote = device ? board.peer + ";{" + device + "}" : board.devices.get(board.peer);
+      const pending = [...this.objects.values()].find(c => c.bridge.board === board && c.bridge.remote === (remote || board.peer) && c.resolve &&
         c.meta.sha === meta.sha && c.meta.type === meta.type && c.meta.size === meta.size);
       if (pending) return pending.promise;
       if (this.objects.size >= 8) return Promise.reject(new Error("Too many active Messenger objects."));
-      const remote = board.devices.get(board.peer);
       const bridge = this.bridge(board, remote || board.peer, remote ? 2 : 1);
       const call = this.objectSession(bridge, board.peer);
       call.meta = meta;
@@ -469,7 +472,7 @@ globalThis.MsnpTransfers = (() => {
         try {
           const raw = Uint8Array.from(atob(body.get("context")), c => c.charCodeAt(0));
           meta = MsnpMedia.descriptor(new TextDecoder().decode(raw).replace(/\0+$/, ""));
-          bytes = this.store.lookup(meta, peer);
+          if (peer !== this.chats.username || meta.type === 3) bytes = this.store.lookup(meta, peer);
         } catch {}
         const app = Number(body.get("appid"));
         if (!bytes || (app !== meta.app && !(meta.type === 8 && [1,12].includes(app))) || this.objects.size >= 8 ||

@@ -223,3 +223,11 @@ The Ruffle runtime test also passed all 15 default wink previews on monthly afte
 A Circle restored by an address-book sync after `NFY DEL` now clears its removal flag. The notification fixture reproduced the stale flag before the fix and passed after it. Native Circle tests now wait for invitation and participant popup states with a bounded timeout. Circle capability aggregation follows Msngr’s per-member model. Azul relays Circle messages to joined sessions without using the nudge capability mask to select a recipient endpoint. [Azul Circle delivery](https://github.com/CubeNotFound/CrossTalk-AZUL-fork/blob/3b5543c34c74a34c25e232daf2962c9b7133cbec/core/backend.py#L1965-L1986)
 
 All 30 Node tests passed. The rebuilt Lite and Ruffle XPIs and the notification and native runtime tests passed on Thunderbird 162.0 and 153.9.0 ESR. The next step is CodeRabbit’s re-review. [PR #3](https://github.com/aralozkaya/MSNPforThunderbird/pull/3)
+
+## Profile picture syncing and animated GIFs
+
+Ported the picture behavior from Msngr commits `0533cef`, `6ee31e8`, and `5a344ae`. Account overrides and peer transfers preserve GIF frames. Roaming uploads confirm the returned bytes and record a separate digest for a matching static thumbnail. A second endpoint can supply the original over P2P. Deletion checks the photo identifiers and contents before replacing a retained tile with the exact Msngr clear marker.
+
+All 34 Node tests passed. Disposable Thunderbird 162.0 monthly and 153.9.0 ESR profiles passed synthetic SOAP, notification, switchboard, image decoding, and P2P tests. Fixtures covered a multi-frame GIF, PNG fallback, a concurrent replacement during deletion, and a same-account transfer followed by removal. The packaged runtime and restart checks passed with `.build/msnp-pictures-ruffle.xpi` on monthly and `.build/msnp-pictures-lite.xpi` on ESR.
+
+The remaining interoperability check is an upload, second-endpoint sync, and removal on live CrossTalk and Escargot test accounts.
