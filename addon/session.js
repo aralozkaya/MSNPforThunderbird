@@ -338,7 +338,7 @@ globalThis.MsnpSession = (() => {
       this.options.onPictureAnnouncement?.();
     }
 
-    async siblingPicture(local, stored) {
+    async siblingPicture(local, stored, signal) {
       const announcement = this.ownAnnouncement;
       if (!announcement || announcement === this.ignoredAnnouncement) return;
       const {device, descriptor, sha} = announcement;
@@ -349,9 +349,9 @@ globalThis.MsnpSession = (() => {
         if (bytes && await MsnpMedia.hash(bytes) === sha) return bytes;
       }
       for (const id of device ? [device, ...others.filter(other => other !== device)] : others) {
-        if (this.signal.aborted || this.ownAnnouncement !== announcement) return;
+        if (this.signal.aborted || signal?.aborted || this.ownAnnouncement !== announcement) return;
         try {
-          const bytes = await this.chats.requestObject(this.username, descriptor, {background: true, device: id});
+          const bytes = await this.chats.requestObject(this.username, descriptor, {background: true, device: id, signal});
           return MsnpProfile.cleared(bytes) ? null : MsnpProfile.raster(bytes, true).bytes;
         } catch {}
       }

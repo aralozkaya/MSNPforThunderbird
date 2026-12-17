@@ -94,8 +94,12 @@ TEST = r"""
   }
   check(MsnpMedia.base64(await change(gif)) === MsnpMedia.base64(gif), "Original GIF upload mismatch");
   retain = true;
-  await change(null);
-  check(MsnpProfile.cleared(stored) && actions.includes("DeleteRelationships"), "Missing verified clear marker");
+  const beforeDelete = writes.length;
+  let retained = false;
+  try { await change(null); } catch (error) { retained = error.message.includes("retained"); }
+  check(retained && writes.length === beforeDelete && actions.includes("DeleteRelationships"), "Unconditional clear overwrite");
+  stored = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAYAAADimHc4AAAARElEQVR4nO3BMREAMAgEsDeIjm4M4P+uHpiTpLbzJgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwN0HTP8CCMbfZuAAAAAASUVORK5CYII="), c => c.charCodeAt(0));
+  check(MsnpProfile.cleared(stored), "Unrecognized Msngr clear marker");
   const storedPng = await change(gif);
   check(writes.slice(-2).join() === "image/gif,image/png" && await MsnpProfile.matches(gif, storedPng), "PNG fallback mismatch");
   replaceDuringDelete = true;

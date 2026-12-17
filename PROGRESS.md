@@ -231,3 +231,9 @@ Ported the picture behavior from Msngr commits `0533cef`, `6ee31e8`, and `5a344a
 All 34 Node tests passed. Disposable Thunderbird 162.0 monthly and 153.9.0 ESR profiles passed synthetic SOAP, notification, switchboard, image decoding, and P2P tests. Fixtures covered a multi-frame GIF, PNG fallback, a concurrent replacement during deletion, and a same-account transfer followed by removal. The packaged runtime and restart checks passed with `.build/msnp-pictures-ruffle.xpi` on monthly and `.build/msnp-pictures-lite.xpi` on ESR.
 
 The remaining interoperability check is an upload, second-endpoint sync, and removal on live CrossTalk and Escargot test accounts.
+
+### PR #4 CodeRabbit review
+
+An explicit edit now cancels sibling picture retrieval. Thunderbird saves the selected original before uploading and records confirmed storage hashes before publishing presence. A matching sibling original can restore animation. A conflicting sibling announcement cannot override a confirmed roaming change. Large overrides keep a complete preview for older add-on versions and bind both original fragments to one version. Failed deletion keeps the saved picture and reports the retained tile. The client recognizes Msngr’s clear marker on read.
+
+All 38 Node tests passed. The storage, notification, P2P, and switchboard fixtures passed in disposable Thunderbird 162.0 and 153.9.0 ESR profiles. The rebuilt `.build/msnp-pictures-ruffle.xpi` passed monthly runtime and restart checks, and `.build/msnp-pictures-lite.xpi` passed on ESR. The next step is CodeRabbit’s re-review.

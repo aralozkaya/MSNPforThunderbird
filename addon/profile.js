@@ -298,8 +298,9 @@ globalThis.MsnpProfile = (() => {
     const result = await verify();
     if (result.confirmed) return result.bytes;
     check();
-    if (result.state.photoId === id && id && (!bytes || dimensions(bytes)[0] !== "image/png")) {
-      await writePhoto({...target, photoId: id}, bytes ? raster(bytes).bytes : marker);
+    if (!bytes) throw new Error("The service retained the picture after deletion.");
+    if (result.state.photoId === id && id && dimensions(bytes)[0] !== "image/png") {
+      await writePhoto({...target, photoId: id}, raster(bytes).bytes);
       const fallback = await verify();
       if (fallback.confirmed) return fallback.bytes;
     }

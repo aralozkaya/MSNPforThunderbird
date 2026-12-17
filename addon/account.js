@@ -118,7 +118,7 @@ globalThis.MsnpAccount = (() => {
         onPictureAnnouncement: () => {
           if (this.session !== session || !this.getBool("syncPicture")) return;
           if (this.pictureEdit && session.ownAnnouncement !== this.pictureEdit.announcement) this.pictureEdit = null;
-          this.pictureRevision++;
+          this.invalidatePictureSync();
           this.refreshOwnPicture();
         },
         onChat: (type, data) => { return this.session === session && MsnpConversations.handle(this, type, data); },
@@ -178,6 +178,7 @@ globalThis.MsnpAccount = (() => {
       if (bytes && MsnpProfile.cleared(bytes)) throw new Error("This image is reserved for clearing a roaming picture.");
       if (bytes) bytes = MsnpProfile.raster(bytes, true).bytes;
       if (this.connected && this.session?.profileOptions && this.getBool("syncPicture")) {
+        if (bytes !== null) MsnpProfileSync.savePicture(this.prefs, bytes);
         this.pictureEdit = {bytes, announcement: this.session.ownAnnouncement};
       } else {
         this.pictureEdit = null;
@@ -186,16 +187,20 @@ globalThis.MsnpAccount = (() => {
       this.pictureSelectionChanged();
       await this.profileWrites;
     },
+    invalidatePictureSync() {
+      this.pictureRevision++;
+      this.siblingDownload?.abort();
+    },
     pictureSelectionChanged() {
       this.prefs.setBoolPref("pictureChosen", true);
       this.deferredPictureConflict = null;
-      this.pictureRevision++;
+      this.invalidatePictureSync();
       this.refreshOwnPicture(true);
     },
     setBool(name) {
       if (name !== "syncPicture") return;
       this.pictureEdit = null;
-      this.pictureRevision++;
+      this.invalidatePictureSync();
       this.deferredPictureConflict = null;
       this.refreshOwnPicture(true);
     },
@@ -252,6 +257,7 @@ globalThis.MsnpAccount = (() => {
     finish(reason, message) {
       const session = this.session;
       this.session = null;
+      this.invalidatePictureSync();
       this.pictureEdit = null;
       this.stopPendingStatus?.();
       this.stopPendingStatus = null;

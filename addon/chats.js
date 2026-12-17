@@ -239,7 +239,7 @@
     }
 
     find(key) {
-      return [...this.boards].find(board => board.key === key && !board.closed);
+      return [...this.boards].find(board => board.key === key && !board.closed && !board.siblingDownload);
     }
 
     async open(key, incoming = null, background = false) {
@@ -254,6 +254,7 @@
       try {
         if (incoming) return await board.start(incoming.slice(1, 4), incoming[0]);
         const response = await this.requestNS("XFR", ["SB"]);
+        if (board.closed) throw new Error("The switchboard has closed.");
         if (response.args[1] !== "SB") throw new Error("Expected a switchboard transfer.");
         return await board.start(response.args.slice(2, 5));
       } catch (error) {
@@ -335,10 +336,29 @@
       }
     }
 
-    async requestObject(peer, xml, {background = false, device} = {}) {
+    async requestObject(peer, xml, {background = false, device, signal} = {}) {
       const meta = MsnpMedia.descriptor(xml);
       if (meta.creator !== email(peer)) throw new Error("Messenger object creator does not match this contact.");
       if (background && meta.type !== 3) throw new Error("Expected a Messenger display picture.");
+      if (signal) {
+        signal.throwIfAborted();
+        // A sibling fetch owns its switchboard so cancellation cannot interrupt a conversation.
+        const board = new Switchboard(this, meta.creator);
+        board.siblingDownload = true;
+        this.boards.add(board);
+        let cancel;
+        const cancelled = new Promise((_, reject) => { cancel = () => reject(signal.reason); });
+        signal.addEventListener("abort", cancel, {once: true});
+        try {
+          board.ready = this.connectBoard(board);
+          await Promise.race([board.ready, cancelled]);
+          signal.throwIfAborted();
+          return await Promise.race([this.transfers.requestObject(board, meta, device), cancelled]);
+        } finally {
+          signal.removeEventListener("abort", cancel);
+          board.close();
+        }
+      }
       const board = await this.boardFor(meta.creator, background);
       try {
         return await this.transfers.requestObject(board, meta, device);

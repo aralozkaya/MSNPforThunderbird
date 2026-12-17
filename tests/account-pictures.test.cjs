@@ -30,7 +30,7 @@ function setup({requestObject, supportStorage = false, conflictAnswer, rejectSto
     },
   })};
   const context = {
-    URL,
+    URL, AbortController,
     atob,
     crypto: webcrypto,
     Ci: {imIStatusInfo: flags, prplIAccount: {NO_ERROR: 0, ERROR_AUTHENTICATION_FAILED: 4}, nsIFileURL},
@@ -130,7 +130,7 @@ function setup({requestObject, supportStorage = false, conflictAnswer, rejectSto
   });
   adapter.buddies.set(peer,{setStatus() {}});
   adapter.contacts.set(peer,{avatarDescriptor:"picture-a", status:"NLN", listMask:1});
-  return {adapter,calls,intervals,prefs,globalUserStatus,picture,passwords,changeServer: bytes => {remote = bytes;}};
+  return {adapter,calls,intervals,prefs,globalUserStatus,picture,passwords,profile:context.MsnpProfile,changeServer: bytes => {remote = bytes;}};
 }
 
 test("online avatars appear in the contact row on login, every ten minutes and on manual refresh", async () => {
@@ -476,5 +476,83 @@ test("a rejected removal retains the saved original and its presence", async () 
   assert.equal(prefs.get("overridePicture"), "AQID");
   assert.equal(calls.filter(([kind]) => kind === "presence").length, 1);
   assert.deepEqual(calls.find(([kind]) => kind === "storage"), ["storage", null]);
+  adapter.disconnect();
+});
+
+test("an explicit clear with an unreadable storage snapshot keeps the original and presence", async () => {
+  const {adapter, profile, picture, calls, prefs} = setup({supportStorage:true});
+  await adapter.selectPicture(picture);
+  adapter.startSession("fixture");
+  await tick();
+  await adapter.profileWrites;
+  profile.snapshot = async () => { throw new Error("snapshot unavailable"); };
+  await adapter.selectPicture(null);
+  assert.equal(prefs.get("overridePicture"), "AQID");
+  assert.deepEqual(calls.filter(([kind]) => kind === "presence").map(([, bytes]) => Array.from(bytes)), [[1, 2, 3]]);
+  adapter.disconnect();
+});
+
+test("a stale sibling cannot hide a confirmed roaming deletion", async () => {
+  const {adapter, picture, changeServer, prefs, calls} = setup({supportStorage:true});
+  await adapter.selectPicture(picture);
+  adapter.startSession("fixture");
+  await tick();
+  await adapter.profileWrites;
+  changeServer(null);
+  adapter.session.siblingPicture = async () => picture;
+  adapter.session.ownAnnouncement = {descriptor:"old picture"};
+  adapter.refreshOwnPicture();
+  await adapter.profileWrites;
+  assert.equal(prefs.get("overridePicture"), "");
+  assert.deepEqual(calls.at(-1), ["presence", null]);
+  adapter.disconnect();
+});
+
+test("a new edit cancels the sibling download and retries only presence after storage succeeds", async () => {
+  const tile = new Uint8Array([7]);
+  const {adapter, prefs, calls} = setup({supportStorage:true, storedCopy:tile});
+  adapter.startSession("fixture");
+  await tick();
+  await adapter.profileWrites;
+  let started;
+  const waiting = new Promise(resolve => { started = resolve; });
+  adapter.session.ownAnnouncement = {descriptor:"sibling"};
+  adapter.session.siblingPicture = async (_, __, signal) => {
+    started();
+    await new Promise(resolve => signal.addEventListener("abort", resolve, {once:true}));
+  };
+  adapter.refreshOwnPicture();
+  await waiting;
+  const original = new Uint8Array([9]);
+  adapter.session.setPicture = async () => { throw new Error("presence failed"); };
+  await adapter.selectPicture(original);
+  assert.equal(prefs.get("overridePicture"), "CQ==");
+  delete adapter.session.siblingPicture;
+  delete adapter.session.setPicture;
+  const writes = calls.filter(([kind]) => kind === "storage").length;
+  adapter.refreshOwnPicture();
+  await adapter.profileWrites;
+  assert.equal(calls.filter(([kind]) => kind === "storage").length, writes);
+  assert.deepEqual(Array.from(calls.at(-1)[1]), [9]);
+  adapter.disconnect();
+});
+
+test("large originals use a complete legacy preview and honor a downgrade clear or replacement", async () => {
+  const {adapter, prefs, profile, calls} = setup();
+  const large = new Uint8Array(800 * 1024).fill(2);
+  profile.raster = (bytes, original) => ({bytes: original ? bytes : new Uint8Array([3])});
+  await adapter.selectPicture(large);
+  assert.equal(prefs.get("overridePicture"), "Aw==");
+  adapter.startSession("fixture");
+  await tick();
+  await adapter.profileWrites;
+  assert.equal(calls.find(([kind]) => kind === "presence")[1].length, large.length);
+  for (const legacy of ["", "BA=="]) {
+    prefs.set("overridePicture", legacy);
+    adapter.refreshOwnPicture();
+    await adapter.profileWrites;
+    const selected = calls.at(-1)[1];
+    assert.equal(selected ? Buffer.from(selected).toString("base64") : "", legacy);
+  }
   adapter.disconnect();
 });
