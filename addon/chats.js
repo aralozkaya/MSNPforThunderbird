@@ -87,7 +87,7 @@
         : await this.socket.request("ANS", [identity, token, sessionId]);
       if (auth.args[1] !== "OK") throw new Error("Switchboard authentication failed.");
       if (sessionId === null) {
-        await this.socket.request("CAL", [owner.username]);
+        if (this.peer !== owner.username) await this.socket.request("CAL", [owner.username]);
         try {
           await this.socket.request("CAL", [this.peer]);
         } catch (error) {
@@ -118,7 +118,15 @@
     member(raw, joining) {
       if (!raw) return;
       const [name, device] = raw.toLowerCase().split(";");
-      if (name === this.owner.username || !name.includes("@")) return;
+      if (name === this.owner.username) {
+        if (this.peer === name && joining && (!device || (MsnpP2P.GUID.test(MsnpP2P.unbrace(device)) &&
+            MsnpP2P.unbrace(device) !== this.owner.endpointId))) {
+          this.members.add(name);
+          this.peerWaiter?.();
+        }
+        return;
+      }
+      if (!name.includes("@")) return;
       if (joining && device && globalThis.MsnpP2P?.GUID.test(MsnpP2P.unbrace(device))) this.devices.set(name, raw.toLowerCase());
       if (!joining && (!device || this.devices.get(name) === raw.toLowerCase())) this.devices.delete(name);
       if (!joining && device) return; // MSNP18 follows the last device's BYE with a user-level BYE.
@@ -178,6 +186,7 @@
         this.owner.transfers?.receive(this, sender, mime.headers, mime.body);
         return;
       }
+      if (sender === this.owner.username && this.peer === sender) return;
       const message = this.assemble(raw, payload);
       if (this.key && message) {
         this.backgroundOnly = false;
@@ -230,7 +239,7 @@
     }
 
     find(key) {
-      return [...this.boards].find(board => board.key === key && !board.closed);
+      return [...this.boards].find(board => board.key === key && !board.closed && !board.siblingDownload);
     }
 
     async open(key, incoming = null, background = false) {
@@ -245,6 +254,7 @@
       try {
         if (incoming) return await board.start(incoming.slice(1, 4), incoming[0]);
         const response = await this.requestNS("XFR", ["SB"]);
+        if (board.closed) throw new Error("The switchboard has closed.");
         if (response.args[1] !== "SB") throw new Error("Expected a switchboard transfer.");
         return await board.start(response.args.slice(2, 5));
       } catch (error) {
@@ -326,13 +336,32 @@
       }
     }
 
-    async requestObject(peer, xml, {background = false} = {}) {
+    async requestObject(peer, xml, {background = false, device, signal} = {}) {
       const meta = MsnpMedia.descriptor(xml);
       if (meta.creator !== email(peer)) throw new Error("Messenger object creator does not match this contact.");
       if (background && meta.type !== 3) throw new Error("Expected a Messenger display picture.");
+      if (signal) {
+        signal.throwIfAborted();
+        // A sibling fetch owns its switchboard so cancellation cannot interrupt a conversation.
+        const board = new Switchboard(this, meta.creator);
+        board.siblingDownload = true;
+        this.boards.add(board);
+        let cancel;
+        const cancelled = new Promise((_, reject) => { cancel = () => reject(signal.reason); });
+        signal.addEventListener("abort", cancel, {once: true});
+        try {
+          board.ready = this.connectBoard(board);
+          await Promise.race([board.ready, cancelled]);
+          signal.throwIfAborted();
+          return await Promise.race([this.transfers.requestObject(board, meta, device), cancelled]);
+        } finally {
+          signal.removeEventListener("abort", cancel);
+          board.close();
+        }
+      }
       const board = await this.boardFor(meta.creator, background);
       try {
-        return await this.transfers.requestObject(board, meta);
+        return await this.transfers.requestObject(board, meta, device);
       } finally {
         if (background && board.backgroundOnly) board.close();
       }

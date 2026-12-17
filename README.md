@@ -37,6 +37,8 @@ Open **Chat Accounts → Properties** for the Messenger account to select **Use 
 
 **Sync the profile picture with other Messenger clients** is enabled by default and works with services that provide profile storage. Thunderbird checks at sign-in and every ten minutes while connected. A picture received from the server applies as an account override. If the local and server pictures conflict, Thunderbird asks whether to keep the local picture, use the server picture, or decide later. Turning sync off keeps the selected picture in Messenger presence and stops reading or writing the roaming picture.
 
+Choose **Override picture…** to share an original animated GIF. Thunderbird keeps its frames for contact display and peer transfers, even when roaming storage returns a static thumbnail. Another signed-in Messenger endpoint can supply the original over P2P. If a service keeps the old picture after a deletion, Thunderbird reports the failed removal and keeps the saved picture.
+
 A first sign-in or a switch to a different sign-in origin can prompt for the password for that service.
 
 TLS is enabled by default for the notification server and switchboards. For a legacy service without TLS, uncheck **Use TLS for sign-in and chat connections** and explicitly enable **Allow unencrypted sign-in and chat for legacy servers** in the Messenger account settings. This exposes Messenger tickets, chat messages, and transfers on the network.

@@ -4,15 +4,44 @@ globalThis.MsnpProfileSync = (() => {
   const { IMServices } = ChromeUtils.importESModule("resource:///modules/IMServices.sys.mjs");
 
   async function localPicture(account) {
-    if (account.prefs.prefHasUserValue("overridePicture")) {
-      const encoded = account.prefs.getStringPref("overridePicture", "");
+    if (account.pictureEdit && account.pictureEdit.bytes !== undefined) return account.pictureEdit.bytes;
+    if (!account.pictureEdit && account.prefs.prefHasUserValue("overridePicture")) {
+      let encoded = account.prefs.getStringPref("overridePicture", "");
+      if (encoded && account.prefs.getStringPref("picturePreviewV2", "") === encoded) {
+        const first = account.prefs.getStringPref("pictureFirstV2", "");
+        const last = account.prefs.getStringPref("pictureLastV2", "");
+        // Both fragments carry the same UUID. An incomplete write falls back to the valid preview.
+        if (first.length > 36 && last.length > 36 && first.slice(0, 36) === last.slice(0, 36)) {
+          encoded = first.slice(36) + last.slice(36);
+        }
+      } else if (encoded.length === 512 * 1024) {
+        encoded += account.prefs.getStringPref("overridePictureTail", "");
+      }
       if (!encoded) return null;
       return Uint8Array.from(atob(encoded), char => char.charCodeAt(0));
     }
     const icon = IMServices.core.globalUserStatus.getUserIcon();
     if (!icon) return null;
     const bytes = await IOUtils.read(icon.QueryInterface(Ci.nsIFileURL).file.path, {maxBytes: 1024 * 1024 + 1});
-    return MsnpProfile.raster(bytes).bytes;
+    if (MsnpProfile.cleared(bytes)) throw new Error("This image is reserved for clearing a roaming picture.");
+    return MsnpProfile.raster(bytes, true).bytes;
+  }
+
+  function savePicture(prefs, bytes) {
+    const encoded = bytes && MsnpMedia.base64(bytes) || "";
+    let preview = encoded;
+    if (encoded.length > 960 * 1024) {
+      preview = MsnpMedia.base64(MsnpProfile.raster(bytes).bytes);
+      const version = crypto.randomUUID();
+      prefs.setStringPref("pictureFirstV2", version + encoded.slice(0, 512 * 1024));
+      prefs.setStringPref("pictureLastV2", version + encoded.slice(512 * 1024));
+      prefs.setStringPref("picturePreviewV2", preview);
+    } else {
+      for (const key of ["picturePreviewV2", "pictureFirstV2", "pictureLastV2"]) prefs.clearUserPref(key);
+    }
+    prefs.clearUserPref("overridePictureTail");
+    if (bytes === undefined) prefs.clearUserPref("overridePicture");
+    else prefs.setStringPref("overridePicture", preview);
   }
 
   async function hash(bytes) {
@@ -60,6 +89,7 @@ globalThis.MsnpProfileSync = (() => {
       }
     }
     async function reportStorageFailure(error) {
+      if (!bytes && (account.pictureEdit || !prefs.prefHasUserValue("pictureChosen"))) throw error;
       try { await advertise(bytes, localHash); }
       catch (presenceError) {
         throw new AggregateError([error, presenceError],
@@ -67,32 +97,58 @@ globalThis.MsnpProfileSync = (() => {
       }
       throw error;
     }
-    if (!options || !account.getBool("syncPicture")) {
+    if (!account.getBool("syncPicture")) {
       await advertise(bytes, localHash);
       return;
     }
 
     // A failed or blocked download is different from a server with no picture.
-    let profile, incoming;
-    try {
-      profile = await MsnpProfile.read(options);
-      if (!live()) return;
-      const avatar = profile.avatarUrl && await MsnpProfile.readAvatar({...options, ...profile});
-      if (profile.avatarUnavailable || (profile.avatarUrl && !avatar)) {
-        throw new Error("The server picture could not be read.");
-      }
-      incoming = avatar?.bytes || null;
-    } catch (error) {
-      return reportStorageFailure(error);
+    let profile, stored, storageError;
+    if (options) {
+      try {
+        profile = await MsnpProfile.snapshot(options);
+        stored = MsnpProfile.cleared(profile.bytes) ? null : profile.bytes;
+      } catch (error) { storageError = error; }
     }
-    const remoteHash = await hash(incoming);
+    if (!live()) return;
+    if (session.siblingPicture && !session.picture && (!session.ownAnnouncement || session.devices?.size === 1) && !account.pictureEdit) {
+      // NLN and UBX can arrive just after the initial CHG.
+      await new Promise(resolve => setTimeout(resolve, 600));
+    }
+    if (!live()) return;
+    let sibling;
+    if (!account.pictureEdit && session.siblingPicture && (stored || !profile)) {
+      const controller = new AbortController();
+      account.siblingDownload = controller;
+      try { sibling = await session.siblingPicture(bytes, stored, controller.signal); }
+      finally { if (account.siblingDownload === controller) account.siblingDownload = null; }
+    }
+    if (!live()) return;
+    if (!profile) {
+      // An independent presence choice can supply this session during a storage outage.
+      if (!account.pictureEdit && !bytes && sibling) await advertise(sibling, await hash(sibling));
+      else if (storageError) return reportStorageFailure(storageError);
+      else await advertise(bytes, localHash);
+      return;
+    }
+    const siblingMatchesStorage = Boolean(sibling && stored && await MsnpProfile.matches(sibling, stored));
+    const incoming = siblingMatchesStorage ? sibling : stored;
+    const storedHash = await hash(stored);
+    const remoteHash = siblingMatchesStorage ? await hash(sibling) : storedHash;
     if (!live()) return;
     let saved;
     try { saved = JSON.parse(prefs.getStringPref("pictureSyncBaseline", "null")); } catch {}
-    const baseline = saved?.url === options.url && typeof saved.local === "string" &&
+    const url = options.url;
+    const baseline = saved?.url === url && typeof saved.local === "string" &&
       typeof saved.remote === "string" ? saved : null;
-    let choice = decision(localHash, remoteHash, baseline, prefs.prefHasUserValue("pictureChosen"));
-    const conflict = JSON.stringify([options.url, localHash, remoteHash, baseline]);
+    let choice = decision(localHash, storedHash, baseline, prefs.prefHasUserValue("pictureChosen"));
+    if (siblingMatchesStorage && localHash === storedHash && localHash !== remoteHash) choice = "server";
+    if (account.pictureEdit) choice = localHash === storedHash ? "same" : "local";
+    if (bytes && stored && localHash === remoteHash) choice = "same";
+    else if (!account.pictureEdit && choice !== "same" && bytes && stored && (!baseline || localHash !== baseline.local) &&
+        await MsnpProfile.matches(bytes, stored)) choice = "same";
+    if (!live()) return;
+    const conflict = JSON.stringify([url, localHash, remoteHash, baseline]);
     if (choice === "ask") {
       choice = account.deferredPictureConflict === conflict ? "later" : ask(account);
       account.deferredPictureConflict = choice === "later" ? conflict : null;
@@ -103,29 +159,33 @@ globalThis.MsnpProfileSync = (() => {
       return;
     }
 
-    let nextLocal = localHash, nextRemote = remoteHash, selected = bytes;
+    let nextLocal = localHash, nextRemote = storedHash, selected = bytes;
     if (choice === "server") {
       // A picture accepted for one Messenger account must not change other protocols or accounts.
-      prefs.setStringPref("overridePicture", incoming ? MsnpMedia.base64(incoming) : "");
+      savePicture(prefs, incoming);
       prefs.setBoolPref("pictureChosen", true);
       nextLocal = remoteHash;
       selected = incoming;
     } else if (choice === "local") {
       try {
-        await MsnpProfile.setAvatar({...options, ...profile, bytes, canContinue: live});
+        const confirmed = await MsnpProfile.setAvatar({...options, ...profile, bytes, previous: profile.bytes, canContinue: live});
+        nextRemote = await hash(confirmed);
       } catch (error) {
+        if (!bytes) throw error;
         return reportStorageFailure(error);
       }
       if (!live()) return;
-      nextRemote = localHash;
+      session.ignoredAnnouncement = session.ownAnnouncement;
     }
+    if (siblingMatchesStorage && choice !== "local") session.ignoredAnnouncement = session.ownAnnouncement;
+    if (account.pictureEdit) {
+      if (account.pictureEdit.bytes === null) savePicture(prefs, null);
+      account.pictureEdit = null;
+      session.ignoredAnnouncement = session.ownAnnouncement;
+    }
+    prefs.setStringPref("pictureSyncBaseline", JSON.stringify({url, local: nextLocal, remote: nextRemote}));
     await advertise(selected, nextLocal);
-    if (live()) {
-      prefs.setStringPref("pictureSyncBaseline", JSON.stringify({
-        url: options.url, local: nextLocal, remote: nextRemote,
-      }));
-    }
   }
 
-  return {sync, decision};
+  return {sync, decision, savePicture};
 })();

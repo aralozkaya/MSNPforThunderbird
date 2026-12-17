@@ -55,7 +55,7 @@ globalThis.MsnpRoster = (() => {
         groups.set(text(group, "groupId").toLowerCase(), text(group, "name"));
       }
     }
-    let ownerName;
+    let ownerName, ownerCid;
     for (const item of all(result, "Contact")) {
       const info = first(item, "contactInfo");
       if (!info || text(item, "fDeleted") === "true") {
@@ -64,6 +64,7 @@ globalThis.MsnpRoster = (() => {
       const type = text(info, "contactType");
       if (type === "Me") {
         ownerName = text(info, "displayName");
+        ownerCid = text(info, "CID");
         continue;
       }
       if (type === "Circle" || text(info, "isMessengerUser") === "false") {
@@ -125,7 +126,7 @@ globalThis.MsnpRoster = (() => {
         }
       }
     }
-    return { contacts: [...contacts.values()], circles: [...circles.values()], groups, ownerName,
+    return { contacts: [...contacts.values()], circles: [...circles.values()], groups, ownerName, ownerCid,
       circleTicket: first(result, "CircleTicket")?.textContent || "" };
   }
 

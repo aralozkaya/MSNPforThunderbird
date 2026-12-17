@@ -111,6 +111,10 @@ globalThis.MsnpMedia = (() => {
     }
 
     confirmPicture() {
+      if (this.picture && this.picture !== this.pendingPicture) {
+        this.size -= this.objects.get(this.picture).bytes.length;
+        this.objects.delete(this.picture);
+      }
       this.picture = this.pendingPicture;
       this.discardPendingPicture();
     }
@@ -124,7 +128,7 @@ globalThis.MsnpMedia = (() => {
     lookup(meta, peer) {
       const item = this.objects.get(meta.type + ":" + meta.sha);
       if (!item || meta.creator !== this.username || item.bytes.length !== meta.size ||
-          (meta.type !== 3 && !item.peers.has(peer))) return null;
+          (meta.type === 3 ? ![this.picture, this.pendingPicture].includes(meta.type + ":" + meta.sha) : !item.peers.has(peer))) return null;
       return item.bytes;
     }
   }
